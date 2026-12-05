@@ -17,6 +17,58 @@ import garmin_sync as sync
 XML = "<Device><Model><Description>FENIX  8 - 51mm, Solar</Description></Model><Id>fixture</Id></Device>"
 DEVICE = {"root": "/fixture/GARMIN", "model": "fenix 8", "identity": "fixture"}
 
+class VolumeMountTests(unittest.TestCase):
+    def volume(self, uri):
+        volume = mock.Mock()
+        volume.get_activation_root.return_value.get_uri.return_value = uri
+        volume.can_mount.return_value = True
+        volume.get_mount.return_value = None
+        return volume
+
+    def test_only_one_fenix_is_mounted_and_retries_are_throttled(self):
+        clock = [0]
+        mounter = sync.FenixVolumeMounter(clock=lambda: clock[0])
+        fenix = self.volume("mtp://091e_51b5_1234/")
+        other = self.volume("mtp://091e_9999_1234/")
+        mounter.reconcile([fenix, self.volume("mtp://091e_51b5_5678/")])
+        fenix.mount.assert_not_called()
+        mounter.reconcile([fenix, other])
+        fenix.mount.assert_called_once()
+        callback = fenix.mount.call_args.args[3]
+        callback(fenix, object(), None)
+        mounter.reconcile([fenix, other])
+        fenix.mount.assert_called_once()
+        clock[0] = 60
+        mounter.reconcile([fenix])
+        self.assertEqual(fenix.mount.call_count, 2)
+        other.mount.assert_not_called()
+
+    def test_mounted_and_unmountable_volumes_are_ignored(self):
+        mounter = sync.FenixVolumeMounter()
+        fenix = self.volume("mtp://091e_51b5_1234/")
+        fenix.get_mount.return_value = object()
+        mounter.reconcile([fenix])
+        fenix.mount.assert_not_called()
+        fenix.get_mount.return_value = None
+        fenix.can_mount.return_value = False
+        mounter.reconcile([fenix])
+        fenix.mount.assert_not_called()
+
+    def test_pending_and_failed_mounts_are_retried_without_overlap(self):
+        clock = [0]
+        mounter = sync.FenixVolumeMounter(clock=lambda: clock[0])
+        fenix = self.volume("mtp://091e_51b5_1234/")
+        mounter.reconcile([fenix])
+        clock[0] = 61
+        mounter.reconcile([fenix])
+        fenix.mount.assert_called_once()
+        fenix.mount_finish.side_effect = RuntimeError("mount failed")
+        with mock.patch.object(sync, "log") as logger:
+            fenix.mount.call_args.args[3](fenix, object(), None)
+        logger.assert_called_once_with("mtp_mount_request_failed", error="mount failed")
+        mounter.reconcile([fenix])
+        self.assertEqual(fenix.mount.call_count, 2)
+
 class Worker:
     def __init__(self): self.cancelled = False
     def cancel(self): self.cancelled = True
