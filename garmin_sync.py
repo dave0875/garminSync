@@ -1409,6 +1409,41 @@ class Controller:
         self.state.update(status="stopping", stopped_at=now())
 
 
+class FenixVolumeMounter:
+    """Request a narrowly scoped MTP mount when the desktop has not done so."""
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.next_attempt = 0
+        self.pending = False
+
+    def reconcile(self, volumes):
+        candidates = []
+        for volume in volumes:
+            root = volume.get_activation_root()
+            uri = root.get_uri() if root else ""
+            if (re.fullmatch(r"mtp://091e_51b5_[^/]+/?", uri, re.IGNORECASE)
+                    and volume.can_mount() and not volume.get_mount()):
+                candidates.append(volume)
+        if len(candidates) != 1 or self.pending or self.clock() < self.next_attempt:
+            return
+        self.pending = True
+        self.next_attempt = self.clock() + 60
+
+        def finished(volume, result, *_):
+            self.pending = False
+            try:
+                volume.mount_finish(result)
+                log("mtp_mount_requested")
+            except Exception as exc:
+                log("mtp_mount_request_failed", error=str(exc))
+
+        try:
+            candidates[0].mount(0, None, None, finished, None)
+        except Exception as exc:
+            self.pending = False
+            log("mtp_mount_request_failed", error=str(exc))
+
+
 def daemon(state):
     import gi
     gi.require_version("Gio", "2.0")
@@ -1440,6 +1475,7 @@ def daemon(state):
 
     controller = Controller(state, launch, alerts=alerts)
     usb_health = UsbHealthObserver(state, alerts=alerts)
+    mounter = FenixVolumeMounter()
 
     def mounts():
         return native_mount_paths(monitor.get_mounts())
@@ -1464,6 +1500,8 @@ def daemon(state):
         state.update(enrolled=True)
         usb_health.observe(linux_usb_presence(), bool(source))
         controller.observe(source)
+        if not source:
+            mounter.reconcile(monitor.get_volumes())
         return True
 
     def mount_removed(_, mount):

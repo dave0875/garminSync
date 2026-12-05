@@ -205,7 +205,10 @@ semantics; use `sync_health.state` when deciding whether an activity is backed u
 
 On GORF, the daemon now reconciles **read-only** Linux sysfs descriptors at
 `/sys/bus/usb/devices` alongside the existing Gio/MTP mount events and 60-second
-mount scan. `usb_state_changed` appears only on state transitions. The structured
+mount scan. If exactly one unmounted Fenix 8 MTP volume is available, it also
+requests a Gio mount and retries at most once per minute. The enrolled watch
+identity is still checked before any backup begins. `usb_state_changed` appears
+only on state transitions. The structured
 `status` state includes `usb_state`, `mtp_mounted`, and `mtp_mount_delayed`:
 
 - `absent`: no visible Garmin USB device; check data cable, connector, and port.
