@@ -77,8 +77,9 @@ def verified_this_connection(state, usb):
             and token is not None and token == state.get("verified_connection_token")
             and progress.get("phase") == "complete" and progress.get("mode") == "copy"
             and details.get("mode") == "copy"
-            and isinstance(details.get("verified"), int) and details["verified"] > 0
-            and isinstance(progress.get("verified"), int) and progress["verified"] > 0):
+            and isinstance(details.get("verified"), int) and details["verified"] >= 0
+            and isinstance(progress.get("verified"), int) and progress["verified"] == details["verified"]
+            and (details["verified"] > 0 or details.get("verification_scope") == "incremental")):
         return False
     activity = details.get("verified_activity")
     if activity and activity.get("run_id") != progress.get("run_id"):
@@ -146,8 +147,13 @@ def presentation(state, usb):
                 "Connect your watch with a USB data cable. The backup runs automatically.",
                 None, False)
     if verified_this_connection(state, usb):
-        verified = (state.get("last_success_details") or {}).get("verified", 0)
-        copied = (state.get("last_success_details") or {}).get("copied", 0)
+        details = state.get("last_success_details") or {}
+        verified = details.get("verified", 0)
+        copied = details.get("copied", 0)
+        if details.get("verification_scope") == "incremental":
+            return ("done", "Done. Recent changes verified.",
+                    f"{verified} recent files verified in Google Drive; {copied} transferred this run. "
+                    "You may disconnect your watch.", 1.0, False)
         return ("done", "Done. Garmin backup verified.",
                 f"{verified} files verified in Google Drive; {copied} transferred this run. "
                 "You may disconnect your watch.", 1.0, False)

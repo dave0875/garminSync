@@ -167,6 +167,12 @@ class ControllerTests(unittest.TestCase):
         self.finish()
         self.assertEqual(len(self.calls), count)
 
+    def test_failed_copy_does_not_advance_incremental_watermark(self):
+        self.state.update(incremental_watermark="2026-01-01T00:00:00+00:00")
+        self.control.observe(DEVICE)
+        self.finish(sync.CommandFailed("fixture failure"))
+        self.assertEqual(self.state.snapshot()["incremental_watermark"], "2026-01-01T00:00:00+00:00")
+
     def test_unverified_disconnect_alerts_once_and_verified_retry_clears_it(self):
         notices = mock.Mock()
         alerts = sync.ConnectionAlerts(self.state, notify=notices)
@@ -493,6 +499,14 @@ OK.
             once.reset_mock()
             self.assertEqual(sync.main(["force"]), 0)
             self.assertEqual(once.call_args.args[1], "copy")
+            self.assertEqual(sync.main(["audit"]), 0)
+            self.assertEqual(once.call_args.args[1], "verify")
+
+    def test_linux_audit_requests_full_verification_from_daemon(self):
+        with mock.patch.object(sync, "IS_DARWIN", False), \
+             mock.patch.object(subprocess, "call", return_value=0) as call:
+            self.assertEqual(sync.main(["audit"]), 0)
+        self.assertIn("--signal=WINCH", call.call_args.args[0])
 
     def test_single_instance_and_legacy_lock(self):
         with tempfile.TemporaryDirectory() as name:
@@ -812,14 +826,52 @@ class LocalRcloneTests(unittest.TestCase):
         path.write_bytes(content)
         return path
     def run_sync(self, mode="copy", runner=None, inspect=False, source_snapshot=False,
-                 linux_snapshot=False):
+                 linux_snapshot=False, incremental=False):
         sdk_python = sync.SDK_PYTHON if sync.SDK_PYTHON.exists() else Path(sys.executable)
         inspector = Path(sync.__file__).resolve().parent / "garmin_fit_inspect.py"
         return sync.SyncRun(self.state, runtime=self.base / "runtime", destination=str(self.destination),
                             archive_base=str(self.archive), runner=runner, inspect=inspect,
                             inspector=inspector, sdk_python=sdk_python).execute(
                                 str(self.source), mode, source_snapshot=source_snapshot,
-                                linux_snapshot=linux_snapshot)
+                                linux_snapshot=linux_snapshot, incremental=incremental)
+    def test_incremental_copy_only_checks_recent_files_and_can_be_empty(self):
+        old = time.time() - 300
+        for path in self.source.rglob("*"):
+            if path.is_file():
+                os.utime(path, (old, old))
+        self.run_sync()
+        cutoff = sync.dt.datetime.fromtimestamp(time.time() - 60, sync.dt.timezone.utc).isoformat()
+        self.state.update(incremental_watermark=cutoff, last_success=cutoff)
+        self.write("Activity/recent.fit", b"new activity")
+        calls = []
+        class RecordingRunner(sync.Runner):
+            def run(self, args, *positional, **kwargs):
+                calls.append(args)
+                return super().run(args, *positional, **kwargs)
+        result = self.run_sync(runner=RecordingRunner(), incremental=True)
+        self.assertEqual((result["considered"], result["copied"], result["verified"]), (1, 1, 1))
+        self.assertEqual(result["verification_scope"], "incremental")
+        self.assertEqual((self.destination / "Activity/recent.fit").read_bytes(), b"new activity")
+        self.assertEqual(len([args for args in calls if args[1] == "copy"]), 1)
+        self.assertFalse(any("--dry-run" in args for args in calls))
+        # Move all source timestamps before a valid, past watermark.
+        for path in self.source.rglob("*"):
+            if path.is_file():
+                os.utime(path, (old, old))
+        self.state.update(incremental_watermark=cutoff)
+        result = self.run_sync(incremental=True)
+        self.assertEqual((result["considered"], result["copied"], result["verified"]), (0, 0, 0))
+        self.assertEqual(result["verification_scope"], "incremental")
+
+    def test_incremental_selection_includes_unknown_dates_and_rejects_future_watermarks(self):
+        now = sync.dt.datetime.now(sync.dt.timezone.utc)
+        cutoff = (now - sync.dt.timedelta(hours=1)).isoformat()
+        items = [{"Path": "old", "ModTime": (now - sync.dt.timedelta(days=1)).isoformat()},
+                 {"Path": "new", "ModTime": now.isoformat()}, {"Path": "unknown"}]
+        self.assertEqual([x["Path"] for x in sync.incremental_selection(
+            items, {"incremental_watermark": cutoff})], ["new", "unknown"])
+        self.assertIsNone(sync.incremental_selection(items, {
+            "incremental_watermark": (now + sync.dt.timedelta(days=1)).isoformat()}))
     def test_selection_checksum_idempotence_archive_no_deletion(self):
         calls = []
         class RecordingRunner(sync.Runner):
