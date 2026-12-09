@@ -826,6 +826,33 @@ def signature(inventory):
     return sorted((item["Path"], item["Size"], item.get("ModTime")) for item in inventory)
 
 
+def incremental_selection(items, state):
+    """Select files modified since the last verified run's conservative watermark."""
+    watermark = state.get("incremental_watermark")
+    if not watermark:
+        # Legacy successful runs did not save their start time. Allow ample overlap
+        # so files modified during the previous copy are selected again.
+        watermark = state.get("last_success")
+        overlap = dt.timedelta(hours=1)
+    else:
+        overlap = dt.timedelta(0)
+    try:
+        cutoff = dt.datetime.fromisoformat(watermark.replace("Z", "+00:00")) - overlap
+        if cutoff.tzinfo is None or cutoff > dt.datetime.now(dt.timezone.utc):
+            raise ValueError("invalid watermark")
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return None
+    selected = []
+    for item in items:
+        try:
+            modified = dt.datetime.fromisoformat(item["ModTime"].replace("Z", "+00:00"))
+            if modified.tzinfo is None or modified >= cutoff:
+                selected.append(item)
+        except (KeyError, AttributeError, TypeError, ValueError, OverflowError):
+            selected.append(item)
+    return selected
+
+
 def checked_md5_manifest(items, expected=None):
     """Reject missing/duplicate hashes and compare each expected native object."""
     result = {}
@@ -1003,7 +1030,8 @@ class SyncRun:
         if counts:
             self.progress(self.progress_phase, **counts)
 
-    def execute(self, source, mode="copy", source_snapshot=False, linux_snapshot=False):
+    def execute(self, source, mode="copy", source_snapshot=False, linux_snapshot=False,
+                incremental=False):
         # Explicitly opt-in until GORF real-device benchmark and acceptance.
         linux_snapshot = bool(linux_snapshot and mode == "copy" and not source_snapshot)
         live_source = source
@@ -1015,6 +1043,9 @@ class SyncRun:
         self.phase_durations = {}
         self.progress_mode = mode
         self.progress_started_at = now()
+        watermark = self.progress_started_at
+        incremental = bool(incremental and mode == "copy" and self.state and
+                           not source_snapshot and not linux_snapshot)
         if mode == "dry-run":
             self.progress_phases = ["inventory", "preview", "preview_source_check", "complete"]
         elif mode == "verify":
@@ -1080,9 +1111,22 @@ class SyncRun:
             (log_directory / "inventory.json").write_text(json.dumps(before, ensure_ascii=True, indent=2))
             if not before:
                 raise CommandFailed("Selected native file inventory is empty")
+            full_before = before
+            selected = incremental_selection(before, self.state.snapshot()) if incremental else None
+            if selected is not None:
+                before = selected
+                log("incremental_selection", run_id=run_id, files=len(before),
+                    total_files=len(full_before))
+                self.progress_phases = ["inventory", "copy", "copy_source_check",
+                                        "verification", "final_check", "fit_inspection", "complete"]
+            else:
+                incremental = False
             # Rclone displays physical LF/CR as Unicode control pictures in lsjson.
             odd_names = any(any(character in item["Path"] for character in "\n\r\u240a\u240d")
                             for item in before)
+            if odd_names and incremental:
+                before = full_before
+                incremental = False
             manifest = directory / "files.txt"
             if odd_names:
                 selection = FILTERS
@@ -1134,6 +1178,7 @@ class SyncRun:
                 source = str(stage)
                 source_snapshot = True
                 before = staged
+                full_before = staged
                 original_device = staged_device
                 live_options = []
                 # Clear stage/listing log before cloud copy statistics are collected.
@@ -1164,8 +1209,9 @@ class SyncRun:
                 args += ["--retries", "1"]
                 if mode == "dry-run":
                     args.append("--dry-run")
-                elif source_snapshot:
-                    log("preview_skipped", run_id=run_id, reason="verified_snapshot")
+                elif source_snapshot or incremental:
+                    log("preview_skipped", run_id=run_id,
+                        reason="incremental" if incremental else "verified_snapshot")
                 else:
                     self.progress("preview", total_files=len(before))
                     self.runner.run([*args, "--dry-run"], stderr,
@@ -1176,13 +1222,14 @@ class SyncRun:
                     if logfile.exists():
                         os.replace(logfile, log_directory / "preview.jsonl")
                     self.progress("preview_source_check", total_files=len(before))
-                    if signature(inventory()) != signature(before):
+                    if signature(inventory()) != signature(full_before):
                         raise CommandFailed("Source inventory changed during preview; retry required")
                     if self.runner.cancellation.is_set() or model_at(Path(source)) != original_device:
                         raise Cancelled("Device disconnected or replaced during preview")
                 self.progress("preview" if mode == "dry-run" else "copy",
                               total_files=len(before))
-                self.runner.run(args, stderr, **progress_options("copy"))
+                if before:
+                    self.runner.run(args, stderr, **progress_options("copy"))
                 changes, stats = read_changes(logfile)
                 copied = len(changes)
                 self.update(copied=copied, copy_completed_at=now(), transfer_stats=stats)
@@ -1190,7 +1237,7 @@ class SyncRun:
                     changed_files=list(changes), dry_run=mode == "dry-run", stats=stats)
                 self.progress("preview_source_check" if mode == "dry-run" else
                               "copy_source_check", total_files=len(before), copied=copied)
-                if signature(inventory()) != signature(before):
+                if signature(inventory()) != signature(full_before):
                     raise CommandFailed("Source inventory changed during copy; retry required")
             else:
                 copied = 0
@@ -1214,11 +1261,11 @@ class SyncRun:
                                      expected=local_hashes)
                 self.progress("verification", total_files=len(before),
                               copied=copied, checked=len(before), checks_total=len(before))
-            else:
+            elif before:
                 self.runner.run([*check_args, *live_options, "--stats", "5s", *selection, *common],
                                 stderr, **progress_options("verify"))
             self.progress("final_check", total_files=len(before), copied=copied)
-            if signature(inventory()) != signature(before):
+            if signature(inventory()) != signature(full_before if not linux_snapshot else before):
                 raise CommandFailed("Source inventory changed during verification; retry required")
             if self.runner.cancellation.is_set() or model_at(Path(source)) != original_device:
                 raise Cancelled("Device disconnected before completion")
@@ -1248,10 +1295,14 @@ class SyncRun:
                 fit_warnings=warnings)
             self.progress("complete", total_files=len(before), copied=copied,
                           verified=len(before))
-            return {"mode": mode, "considered": len(before), "copied": copied,
-                    "verified": len(before), "archive": archive if mode == "copy" else None,
-                    "fit_warnings": warnings, "verified_at": verified_at,
-                    "verified_activity": activity}
+            result = {"mode": mode, "considered": len(before), "copied": copied,
+                      "verified": len(before), "archive": archive if mode == "copy" else None,
+                      "fit_warnings": warnings, "verified_at": verified_at,
+                      "verified_activity": activity,
+                      "verification_scope": "incremental" if incremental else "full"}
+            if mode == "copy":
+                result["incremental_watermark"] = watermark
+            return result
 
     def inspect_fits(self, source, inventory, stderr):
         files = representative_files(inventory)
@@ -1383,7 +1434,9 @@ class Controller:
                     retry_after_seconds=delay)
         else:
             fields = dict(result or {})
-            fields.update(status="connected" if mode == "dry-run" else "success", completed_at=now())
+            fields.update(status=("success" if mode == "copy" or
+                                  (mode == "verify" and self.successful) else "connected"),
+                          completed_at=now())
             progress = self.state.snapshot().get("sync_progress") or {}
             fields["sync_progress"] = {**progress, "phase": "complete",
                                        "updated_at": now(),
@@ -1462,7 +1515,8 @@ def daemon(state):
             try:
                 result = SyncRun(state, runner=runner, token=epoch,
                                  alerts=alerts).execute(source["root"], mode,
-                    linux_snapshot=os.environ.get("GARMIN_SYNC_LINUX_SNAPSHOT") == "1")
+                    linux_snapshot=os.environ.get("GARMIN_SYNC_LINUX_SNAPSHOT") == "1",
+                    incremental=True)
                 error = None
             except Exception as exc:
                 result, error = None, exc
@@ -1524,6 +1578,8 @@ def daemon(state):
                          lambda: (controller.request("copy"), True)[1])
     GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR2,
                          lambda: (controller.request("dry-run"), True)[1])
+    GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGWINCH,
+                         lambda: (controller.request("verify"), True)[1])
     GLib.timeout_add_seconds(60, scan)
     GLib.timeout_add_seconds(5, lambda: (controller.tick(), True)[1])
     scan()
@@ -1993,7 +2049,7 @@ def main(argv=None):
     commands.add_parser("watch")
     single = commands.add_parser("once")
     single.add_argument("--dry-run", action="store_true")
-    for name in ("status", "force", "dry-run", "verify", "doctor", "readiness"):
+    for name in ("status", "force", "dry-run", "verify", "audit", "doctor", "readiness"):
         commands.add_parser(name)
     progress_command = commands.add_parser("progress")
     progress_command.add_argument("--watch", action="store_true",
@@ -2066,15 +2122,15 @@ def main(argv=None):
         return enroll(args.replace)
     if args.command == "watch":
         return macos_watch(State())
-    if args.command in ("force", "dry-run"):
+    if args.command in ("force", "dry-run", "audit"):
         if IS_DARWIN:
             try:
                 with RunLocks():
-                    return once(State(), "copy" if args.command == "force" else "dry-run")
+                    return once(State(), {"force": "copy", "dry-run": "dry-run", "audit": "verify"}[args.command])
             except Busy as exc:
                 log("busy", error=str(exc))
                 return 75
-        sig = "USR1" if args.command == "force" else "USR2"
+        sig = {"force": "USR1", "dry-run": "USR2", "audit": "WINCH"}[args.command]
         log("request_sent", mode=args.command, signal=sig)
         return subprocess.call(["/usr/bin/systemctl", "--user", "kill", "--kill-who=main",
                                 "--signal=" + sig, "garmin-sync.service"])

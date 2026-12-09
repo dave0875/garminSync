@@ -15,7 +15,9 @@ first materializes a temporary, verified snapshot of the selected `GARMIN` tree.
 Google Drive mutation begins until staging completes and the enrolled Fenix identity
 has been confirmed.
 
-The device filesystem is authoritative. `rclone copy` is non-destructive: destination-only objects remain, changed destination objects are placed beneath `gdrive:Garmin/Fenix8_Archive`, and the watch is never written to. FIT decoding is post-copy diagnostics; it cannot reject a legitimate native artifact.
+The device filesystem is authoritative. `rclone copy` is non-destructive: destination-only objects remain, changed destination objects are placed beneath `gdrive:Garmin/Fenix8_Archive`, and the watch is never written to. FIT decoding is post-copy diagnostics; it cannot reject a legitimate native artifact. On Linux, automatic runs select files modified since the previous verified sync and check those files; they do not recheck all historical files on each connection.
+
+The daemon records the start time of a successful run as the next selection watermark, so changes during that run are included next time. For the first run after upgrading an existing installation, it uses a one-hour overlap before the last success. Files with missing or invalid timestamps are included. If there is no valid prior success, the daemon performs a full baseline copy. An incremental run cannot detect an old file whose timestamp is preserved or moved backward, or independent corruption of an older Drive object. Run `garmin-syncctl audit` when a full source-to-Drive checksum check is needed; it is read-only and does not repair mismatches.
 
 The backup is bound to an explicitly enrolled Fenix identity. The raw Garmin device ID is never stored; its SHA-256 identity is written to `~/.config/garmin-sync/device.json` with private permissions. An unenrolled, different, or ambiguous Fenix cannot write into the authoritative backup.
 
@@ -194,7 +196,7 @@ preview is labeled separately from a verified backup.
 - `waiting_for_device`: no mounted enrolled watch; last success is historical.
 - `connected_unverified`: the watch is visible, but this mount session has no verified copy yet.
 - `syncing`: a copy/verification is active; the backup is not yet proven.
-- `synced`: the currently mounted watch completed a verified copy in this daemon session.
+- `synced`: the currently mounted watch completed a verified copy in this daemon session; check `verification_scope` for incremental versus full coverage.
 - `degraded`: device unenrolled, run failed/blocked/retrying, or daemon not ready.
 
 `readiness` remains the process/build deployment gate and does not require a
@@ -404,6 +406,7 @@ garmin-syncctl doctor
 journalctl --user -u garmin-sync.service -n 50 --no-pager
 garmin-syncctl force
 garmin-syncctl dry-run
+garmin-syncctl audit  # queue a full read-only checksum audit in the daemon
 garmin_fit_inspect.py /path/to/native.fit
 
 # A full direct verification owns the same process lock as the daemon.

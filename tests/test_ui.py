@@ -58,6 +58,16 @@ class CompanionStateTests(unittest.TestCase):
         self.assertFalse(ui.verified_this_connection(state, "fenix_mtp_interface"))
         self.assertNotEqual(ui.presentation(state, "fenix_mtp_interface")[0], "done")
 
+    def test_empty_incremental_run_reports_recent_changes_only(self):
+        state = successful_state()
+        state["last_success_details"].update(verification_scope="incremental", verified=0,
+                                             copied=0, verified_activity=None)
+        state["sync_progress"]["verified"] = 0
+        kind, title, message, *_ = ui.presentation(state, "fenix_mtp_interface")
+        self.assertEqual(kind, "done")
+        self.assertIn("Recent changes", title)
+        self.assertIn("0 recent files", message)
+
     def test_unmounted_or_transient_never_done(self):
         state = successful_state()
         self.assertFalse(ui.verified_this_connection(state, "garmin_transient"))
