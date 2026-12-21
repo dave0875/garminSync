@@ -19,6 +19,8 @@ permissions:
 
 jobs:
   test:
+    # Do not schedule untrusted fork code on the bare-metal runner.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, Linux, X64, gorf, garmin-sync]
     timeout-minutes: 10
     steps:

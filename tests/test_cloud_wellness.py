@@ -134,6 +134,7 @@ class WellnessTests(unittest.TestCase):
             root = Path(d)
             public = root / "public"
             public.mkdir(mode=0o755)
+            public.chmod(0o755)  # independent of CI's restrictive umask
             with self.assertRaises(ValueError):
                 acquire_wellness({}, public, DAY, DAY)
             private = root / "private"
