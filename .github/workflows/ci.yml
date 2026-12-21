@@ -31,6 +31,33 @@ jobs:
           test "$RUNNER_ENVIRONMENT" = self-hosted
           test "$RUNNER_NAME" = garmin-sync-gorf
           test "$(hostname -s | tr '[:lower:]' '[:upper:]')" = GORF
+      - name: Report local pilot isolation prerequisites (no private file access)
+        run: |
+          set -euo pipefail
+          # Read only account identity and kernel/process admission metadata.
+          # No personal HOME, credentials, health files, or service logs.
+          if [[ "$(id -u)" = "$(id -u dbarker)" ]]; then
+            echo "native_runner_distinct_uid=no"
+            if systemctl --user is-active --quiet garmin-sync.service >/dev/null 2>&1; then
+              echo "native_service_active=yes"
+            else
+              echo "native_service_active=not_verified"
+            fi
+          else
+            echo "native_runner_distinct_uid=yes"
+            echo "native_service_active=not_verified"
+          fi
+          if [[ "$(awk '/^NoNewPrivs:/ {print $2}' /proc/self/status)" = 1 ]]; then
+            echo "runner_no_new_privileges=yes"
+          else
+            echo "runner_no_new_privileges=no"
+          fi
+          if id -Gn | tr ' ' '\n' | grep -Exq 'root|sudo|wheel|admin|docker|lxd|incus|libvirt|disk'; then
+            echo "runner_privileged_group_present=yes"
+          else
+            echo "runner_privileged_group_present=no"
+          fi
+          echo "pilot_isolation=requires_independent_local_review"
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
