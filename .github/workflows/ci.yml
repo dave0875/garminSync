@@ -35,9 +35,15 @@ jobs:
       - name: Install test dependencies
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y rclone ripgrep python3-gi gir1.2-gtk-3.0 xvfb xauth librsvg2-common shellcheck
-          python -m pip install --upgrade pip
+          # The GORF runner has no-new-privileges; CI must never require sudo.
+          # Missing host packages are a provisioning failure, not grounds to weaken isolation.
+          for executable in rclone rg xvfb-run shellcheck; do
+            if ! command -v "$executable" >/dev/null 2>&1; then
+              echo "GORF provisioning missing required tool: $executable" >&2
+              exit 1
+            fi
+          done
+          /usr/bin/python3 -c "import gi; gi.require_version('Gio','2.0'); from gi.repository import Gio"
           python -m pip install -r requirements.txt
       - name: Static checks
         run: |
