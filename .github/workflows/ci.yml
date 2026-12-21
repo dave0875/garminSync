@@ -83,8 +83,10 @@ jobs:
           trap 'rm -rf -- "$scratch"' EXIT
           mkdir "$scratch/home" "$scratch/tmp"
           clean() {
-            env -i PATH="$PATH" HOME="$scratch/home" TMPDIR="$scratch/tmp" LC_ALL=C.UTF-8 PYTHONPATH="$GITHUB_WORKSPACE" "$@"
+            env -i PATH="$PATH" LD_LIBRARY_PATH="$pythonLocation/lib" HOME="$scratch/home" TMPDIR="$scratch/tmp" LC_ALL=C.UTF-8 PYTHONPATH="$GITHUB_WORKSPACE" "$@"
           }
+          # setup-python’s dynamically linked runtime needs its own lib directory.
+          test -f "$pythonLocation/lib/libpython3.12.so.1.0"
           clean python -m venv "$scratch/venv"
           py="$scratch/venv/bin/python"
           clean "$py" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r requirements-cloud.txt
