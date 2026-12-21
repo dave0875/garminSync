@@ -8,6 +8,15 @@ import zipfile
 
 MAX_BYTES = 64 * 1024 * 1024
 
+def fit_crc(data):
+    """FIT CRC-16 (reflected polynomial 0xA001, initial zero)."""
+    crc = 0
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0xA001 if crc & 1 else 0)
+    return crc
+
 def original_fit(payload):
     if len(payload) > MAX_BYTES:
         raise ValueError("archive too large")
@@ -21,6 +30,12 @@ def original_fit(payload):
     size = int.from_bytes(data[4:8], "little")
     if len(data) != data[0] + size + 2:
         raise ValueError("invalid FIT length")
+    if data[0] == 14:
+        header_crc = int.from_bytes(data[12:14], "little")
+        if header_crc and fit_crc(data[:12]) != header_crc:
+            raise ValueError("invalid FIT header CRC")
+    if fit_crc(data[:-2]) != int.from_bytes(data[-2:], "little"):
+        raise ValueError("invalid FIT file CRC")
     return data
 
 def acquire(client, destination, download, *, page_size=20, max_pages=5):
