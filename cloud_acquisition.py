@@ -1,79 +1,302 @@
-"""Experimental cloud acquisition core. No network or Drive writes on import."""
+"""Optional cloud activity acquisition. No network or Drive writes on import.
+
+Staging is local, owner-only and distinct from the native device backup.
+The caller supplies an authenticated client and its original-export method.
+"""
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import io
 import os
 from pathlib import Path
-import tempfile
+import re
+import stat
+import uuid
 import zipfile
 
 MAX_BYTES = 64 * 1024 * 1024
+MAX_ACTIVITY_ID = (1 << 63) - 1
+MAX_STAGED_ENTRIES = 100_000
+_ARTIFACT = re.compile(r"([1-9][0-9]{0,18})-([0-9a-f]{64})[.]fit")
+_PART = re.compile(r"[.]cloud-activity-part-[0-9a-f]{32}")
+_LOCK_NAME = ".cloud-activity.lock"
+
 
 def fit_crc(data):
     """FIT CRC-16 (reflected polynomial 0xA001, initial zero)."""
     crc = 0
+    # A byte-table implementation avoids eight Python iterations per byte.
     for byte in data:
-        crc ^= byte
-        for _ in range(8):
-            crc = (crc >> 1) ^ (0xA001 if crc & 1 else 0)
+        crc = (crc >> 8) ^ _CRC_TABLE[(crc ^ byte) & 0xFF]
     return crc
 
-def original_fit(payload):
-    if len(payload) > MAX_BYTES:
-        raise ValueError("archive too large")
-    with zipfile.ZipFile(io.BytesIO(payload)) as archive:
-        files = [i for i in archive.infolist() if not i.is_dir() and i.filename.lower().endswith(".fit")]
-        if len(files) != 1 or files[0].file_size > MAX_BYTES:
-            raise ValueError("expected one bounded FIT")
-        data = archive.read(files[0])
-    if len(data) < 14 or data[0] not in (12, 14) or data[8:12] != b".FIT":
+
+def _make_crc_table():
+    table = []
+    for i in range(256):
+        crc = i
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0xA001 if crc & 1 else 0)
+        table.append(crc)
+    return tuple(table)
+
+
+_CRC_TABLE = _make_crc_table()
+
+
+def _check_fit(data):
+    if len(data) < 14 or len(data) > MAX_BYTES:
+        raise ValueError("invalid FIT length")
+    if data[0] not in (12, 14) or data[8:12] != b".FIT":
         raise ValueError("invalid FIT header")
     size = int.from_bytes(data[4:8], "little")
-    if len(data) != data[0] + size + 2:
+    # This path deliberately accepts only a single complete FIT file.
+    if not size or len(data) != data[0] + size + 2:
         raise ValueError("invalid FIT length")
     if data[0] == 14:
         header_crc = int.from_bytes(data[12:14], "little")
         if header_crc and fit_crc(data[:12]) != header_crc:
             raise ValueError("invalid FIT header CRC")
-    if fit_crc(data[:-2]) != int.from_bytes(data[-2:], "little"):
+    if fit_crc(memoryview(data)[:-2]) != int.from_bytes(data[-2:], "little"):
         raise ValueError("invalid FIT file CRC")
+
+
+def original_fit(payload):
+    """Extract the single FIT member without using archive paths on disk."""
+    if not isinstance(payload, bytes):
+        raise ValueError("expected original archive bytes")
+    if len(payload) > MAX_BYTES:
+        raise ValueError("archive too large")
+    with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+        files = [i for i in archive.infolist()
+                 if not i.is_dir() and i.filename.lower().endswith(".fit")]
+        if len(files) != 1 or not 0 < files[0].file_size <= MAX_BYTES:
+            raise ValueError("expected one bounded FIT")
+        with archive.open(files[0]) as stream:
+            data = stream.read(MAX_BYTES + 1)
+        if len(data) != files[0].file_size:
+            raise ValueError("FIT archive member size mismatch")
+    _check_fit(data)
     return data
 
-def acquire(client, destination, download, *, page_size=20, max_pages=5):
-    """Injected authenticated client and original-download callable.
-    Store immutable content-addressed revisions; never touch native backups.
+
+def validate_activity_fit(data):
+    """Require Garmin FIT SDK decode and activity type before live publication.
+
+    The SDK import is lazy; offline tests may inject a validator instead.
+    Never return or log decoder errors, which may contain private values.
     """
-    if not 1 <= page_size <= 100 or not 1 <= max_pages <= 100:
-        raise ValueError("invalid pagination bounds")
-    root = Path(destination)
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    count = 0
-    seen = set()
-    for page in range(max_pages):
-        activities = client.get_activities(page * page_size, page_size)
-        for activity in activities:
-            aid = activity["activityId"]
-            if type(aid) is not int or aid <= 0:
-                raise ValueError("invalid activity ID")
-            if aid in seen:
-                continue
-            seen.add(aid)
-            data = original_fit(download(aid))
-            digest = hashlib.sha256(data).hexdigest()
-            target = root / f"{aid}-{digest}.fit"
-            if target.exists():
-                if target.read_bytes() != data:
-                    raise ValueError("existing artifact mismatch")
-                continue
-            fd, name = tempfile.mkstemp(dir=root)
+    from garmin_fit_sdk import Decoder, Stream
+
+    _check_fit(data)
+    try:
+        stream = Stream.from_byte_array(bytearray(data))
+        try:
+            messages, errors = Decoder(stream).read()
+        finally:
+            stream.close()
+    except Exception:
+        raise ValueError("FIT SDK decode failed") from None
+    if errors:
+        raise ValueError("FIT SDK decode failed")
+    ids = messages.get("file_id_mesgs", [])
+    if len(ids) != 1 or ids[0].get("type") not in ("activity", 4):
+        raise ValueError("FIT is not an activity")
+
+
+def _trusted_dir(info, *, private=False):
+    if not stat.S_ISDIR(info.st_mode):
+        raise PermissionError("invalid staging directory type")
+    uid = os.getuid()
+    if private:
+        if info.st_uid != uid or info.st_mode & 0o077:
+            raise PermissionError("activity staging must be owner-only")
+    elif (info.st_uid not in (0, uid)
+          or (info.st_mode & 0o022 and not
+              (info.st_uid == 0 and info.st_mode & stat.S_ISVTX))):
+        raise PermissionError("untrusted staging ancestor")
+
+
+@contextmanager
+def _private_root(path):
+    root = Path(path).expanduser()
+    if not root.is_absolute() or ".." in root.parts or len(root.parts) < 2:
+        raise ValueError("absolute staging directory required")
+    # Open every component without following symbolic links; use dir_fd for
+    # all child operations so a path rename cannot retarget an active run.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(root.anchor, flags)
+    try:
+        _trusted_dir(os.fstat(fd))
+        for index, part in enumerate(root.parts[1:], 1):
             try:
-                with os.fdopen(fd, "wb") as stream:
-                    stream.write(data)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.link(name, target)
-                count += 1
-            finally:
-                os.unlink(name)
-        if len(activities) < page_size:
-            return {"written": count, "page_limit_reached": False}
-    return {"written": count, "page_limit_reached": True}
+                child = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(part, 0o700, dir_fd=fd)
+                except FileExistsError:
+                    pass
+                child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            _trusted_dir(os.fstat(fd), private=index == len(root.parts) - 1)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _private_file(info, *, max_links=1):
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_mode & 0o077 or info.st_nlink > max_links
+            or info.st_nlink < 1):
+        raise PermissionError("invalid activity staging file")
+
+
+@contextmanager
+def _staging_lock(root):
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    fd = os.open(_LOCK_NAME, flags, 0o600, dir_fd=root)
+    try:
+        _private_file(os.fstat(fd))
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("activity acquisition already running") from None
+        yield
+    finally:
+        os.close(fd)
+
+
+def _read_artifact(root, name):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    fd = os.open(name, flags, dir_fd=root)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        _private_file(info)
+        if info.st_size > MAX_BYTES:
+            raise ValueError("staged FIT too large")
+        data = stream.read(MAX_BYTES + 1)
+        if len(data) > MAX_BYTES or len(data) != info.st_size:
+            raise ValueError("staged FIT size mismatch")
+        return data
+
+
+def _index_artifacts(root):
+    """Recover abandoned private temp names and index canonical artifacts."""
+    by_id = {}
+    cleaned = False
+    with os.scandir(root) as entries:
+        for index, entry in enumerate(entries, 1):
+            if index > MAX_STAGED_ENTRIES:
+                raise ValueError("activity staging entry limit exceeded")
+            name = entry.name
+            if _PART.fullmatch(name):
+                # A crash after atomic link can leave a second name for the
+                # published inode. Remove only our reserved private part names.
+                _private_file(entry.stat(follow_symlinks=False), max_links=2)
+                os.unlink(name, dir_fd=root)
+                cleaned = True
+                continue
+            match = _ARTIFACT.fullmatch(name)
+            if match:
+                by_id.setdefault(int(match[1]), []).append(name)
+    if cleaned:
+        os.fsync(root)
+    return by_id
+
+
+def _verify_artifact(root, name, validate):
+    data = _read_artifact(root, name)
+    if hashlib.sha256(data).hexdigest() != _ARTIFACT.fullmatch(name)[2]:
+        raise ValueError("existing artifact mismatch")
+    _check_fit(data)
+    if validate is not None:
+        validate(data)
+
+
+def _publish(root, aid, data):
+    digest = hashlib.sha256(data).hexdigest()
+    name = f"{aid}-{digest}.fit"
+    try:
+        existing = _read_artifact(root, name)
+    except FileNotFoundError:
+        pass
+    else:
+        if existing != data:
+            raise ValueError("existing artifact mismatch")
+        return False
+    part = f".cloud-activity-part-{uuid.uuid4().hex}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(part, flags, 0o600, dir_fd=root)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        # Hard-link, not rename/replace: a revision name can never be replaced.
+        try:
+            os.link(part, name, src_dir_fd=root, dst_dir_fd=root,
+                    follow_symlinks=False)
+            written = True
+        except FileExistsError:
+            if _read_artifact(root, name) != data:
+                raise ValueError("existing artifact mismatch")
+            written = False
+    finally:
+        os.unlink(part, dir_fd=root)
+        os.fsync(root)
+    return written
+
+
+def acquire(client, destination, download, *, page_size=20, max_pages=5,
+            max_downloads=100, refresh_existing=True, validate=None):
+    """Fetch bounded original-export archives into immutable local staging.
+
+    Frequent polls may set refresh_existing=False to skip verified known IDs;
+    separate reconciliation must set True to discover revised original bytes.
+    The returned limits indicate an incomplete scan, never a complete backup.
+    Supply validate_activity_fit for real acquisition before Drive publication.
+    Network errors propagate immediately: retry/backoff belongs in the scheduler.
+    """
+    if (type(page_size) is not int or not 1 <= page_size <= 100
+            or type(max_pages) is not int or not 1 <= max_pages <= 100
+            or type(max_downloads) is not int or not 1 <= max_downloads <= 1000
+            or type(refresh_existing) is not bool):
+        raise ValueError("invalid acquisition bounds")
+    written = downloaded = skipped = 0
+    seen = set()
+
+    def result(*, page_limit=False, download_limit=False):
+        return {"written": written, "downloaded": downloaded, "skipped": skipped,
+                "page_limit_reached": page_limit,
+                "download_limit_reached": download_limit}
+
+    with _private_root(destination) as root, _staging_lock(root):
+        by_id = _index_artifacts(root)
+        for page in range(max_pages):
+            activities = client.get_activities(page * page_size, page_size)
+            if not isinstance(activities, list) or len(activities) > page_size:
+                raise ValueError("invalid activity page")
+            for activity in activities:
+                aid = activity.get("activityId") if isinstance(activity, dict) else None
+                if type(aid) is not int or not 1 <= aid <= MAX_ACTIVITY_ID:
+                    raise ValueError("invalid activity ID")
+                if aid in seen:
+                    continue
+                seen.add(aid)
+                if not refresh_existing and aid in by_id:
+                    for name in by_id[aid]:
+                        _verify_artifact(root, name, validate)
+                    skipped += 1
+                    continue
+                if downloaded >= max_downloads:
+                    return result(download_limit=True)
+                data = original_fit(download(aid))
+                downloaded += 1
+                if validate is not None:
+                    validate(data)
+                if _publish(root, aid, data):
+                    written += 1
+            if len(activities) < page_size:
+                return result()
+    return result(page_limit=True)

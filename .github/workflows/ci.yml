@@ -25,7 +25,10 @@ jobs:
       - name: Require GORF self-hosted runner
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: test "$RUNNER_ENVIRONMENT" = self-hosted
+        run: |
+          test "$RUNNER_ENVIRONMENT" = self-hosted
+          test "$RUNNER_NAME" = garmin-sync-gorf
+          test "$(hostname -s | tr '[:lower:]' '[:upper:]')" = GORF
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -56,13 +59,40 @@ jobs:
             echo "Forbidden cloud-client reference detected" >&2
             exit 1
           fi
+          if rg -in '(^|[[:space:]])(from|import)[[:space:]]+cloud_|cloud_runner[.]py' garmin_sync.py garmin_fit_inspect.py garmin_sync_ui.py bin systemd scripts; then
+            echo "Optional cloud code must not enter native execution paths" >&2
+            exit 1
+          fi
           /usr/bin/python3 -c "import gi; gi.require_version('Gio','2.0'); from gi.repository import Gio"
       - name: Synthetic graphical companion render
         run: xvfb-run -a /usr/bin/python3 garmin_sync_ui.py --smoke-test
       - name: Regression tests
         env:
           PYTHONPATH: ${{ github.workspace }}
-        run: python -m unittest discover -s tests -v
+        run: |
+          set -euo pipefail
+          python -m unittest discover -s tests -p 'test_sync.py' -v
+          python -m unittest discover -s tests -p 'test_ui.py' -v
+      - name: Qualify pinned optional wireless client and synthetic fixtures
+        run: |
+          set -euo pipefail
+          umask 077
+          # Synthetic-only; do not inherit personal HOME, token or rclone settings.
+          # No sudo, real login, health artifacts, or deployment in this step.
+          scratch="$(mktemp -d /tmp/garmin-cloud-ci.XXXXXXXX)"
+          trap 'rm -rf -- "$scratch"' EXIT
+          mkdir "$scratch/home" "$scratch/tmp"
+          clean() {
+            env -i PATH="$PATH" HOME="$scratch/home" TMPDIR="$scratch/tmp" LC_ALL=C.UTF-8 PYTHONPATH="$GITHUB_WORKSPACE" "$@"
+          }
+          clean python -m venv "$scratch/venv"
+          py="$scratch/venv/bin/python"
+          clean "$py" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r requirements-cloud.txt
+          clean "$py" -m pip check
+          clean "$py" -c 'from garminconnect import Garmin, GarminConnectAuthenticationError, GarminConnectConnectionError, GarminConnectTooManyRequestsError, GarminConnectNotFoundError, GarminConnectConsentRequiredError; import garmin_fit_sdk; g=Garmin(retry_attempts=0,verify_login=True); assert g.ActivityDownloadFormat.ORIGINAL'
+          test -x /usr/bin/rclone
+          clean "$py" cloud_runner.py --help
+          clean "$py" -m unittest discover -s tests -p 'test_cloud*.py' -v
 
   deploy:
     needs: test
@@ -79,6 +109,13 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Require GORF self-hosted runner
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          test "$RUNNER_ENVIRONMENT" = self-hosted
+          test "$RUNNER_NAME" = garmin-sync-gorf
+          test "$(hostname -s | tr '[:lower:]' '[:upper:]')" = GORF
       - name: Deploy tested native-only implementation
         env:
           GITHUB_TOKEN: ${{ github.token }}

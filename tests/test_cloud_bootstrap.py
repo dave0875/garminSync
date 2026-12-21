@@ -1,23 +1,19 @@
-import tempfile
 import unittest
 from pathlib import Path
-from cloud_bootstrap import bootstrap
+from unittest.mock import patch
+from cloud_bootstrap import main
+
 
 class BootstrapTests(unittest.TestCase):
     def test_noninteractive_refused(self):
-        with tempfile.TemporaryDirectory() as d:
-            with self.assertRaises(RuntimeError):
-                bootstrap(None, Path(d)/"tokens", terminal=False, read_email=None, read_secret=None)
-    def test_private_bootstrap_and_no_overwrite(self):
-        class Client:
-            def __init__(self, **kwargs):
-                assert kwargs["prompt_mfa"]() == "synthetic"
-            def login(self, root):
-                (Path(root)/"garmin_tokens.json").write_text("{}")
-        with tempfile.TemporaryDirectory() as d:
-            path = Path(d)/"tokens"
-            args = dict(terminal=True, read_email=lambda _: "synthetic", read_secret=lambda _: "synthetic")
-            bootstrap(Client, path, **args)
-            self.assertEqual((path/"garmin_tokens.json").stat().st_mode & 0o777, 0o600)
-            with self.assertRaises(RuntimeError):
-                bootstrap(Client, path, **args)
+        with patch("cloud_bootstrap.sys.stdin.isatty", return_value=False), \
+                patch("cloud_bootstrap.enroll_interactive") as enroll:
+            self.assertEqual(main(["/private/tokens"]), 2)
+            enroll.assert_not_called()
+
+    def test_uses_only_bound_enrollment_path(self):
+        with patch("cloud_bootstrap.sys.stdin.isatty", return_value=True), \
+                patch("cloud_bootstrap.sys.stderr.isatty", return_value=True), \
+                patch("cloud_bootstrap.enroll_interactive") as enroll:
+            self.assertEqual(main(["/private/tokens", "--reauthenticate"]), 0)
+            enroll.assert_called_once_with(Path("/private/tokens"), reauthenticate=True)

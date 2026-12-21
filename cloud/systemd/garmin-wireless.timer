@@ -1,0 +1,11 @@
+[Unit]
+Description=Poll optional Garmin wireless staging
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=10min
+AccuracySec=1min
+Persistent=false
+
+[Install]
+WantedBy=timers.target

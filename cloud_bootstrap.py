@@ -1,39 +1,30 @@
-"""Interactive bootstrap; invoke only in a private local terminal."""
-import getpass
-import os
+"""Compatibility entrypoint for explicit local account enrollment.
+
+The earlier unbound bootstrap is superseded by cloud_auth.enroll_interactive;
+both entrypoints now enforce the same private, locked account binding.
+"""
+import argparse
+from pathlib import Path
 import sys
-from cloud_auth import private_store
 
-def bootstrap(factory, path, *, terminal, read_email, read_secret):
-    if not terminal:
-        raise RuntimeError("local interactive terminal required")
-    root = private_store(path, existing=False)
-    if (root / "garmin_tokens.json").exists():
-        raise RuntimeError("existing tokens: use a new private directory")
-    old = os.umask(0o077)
-    try:
-        client = factory(email=read_email("Garmin email: ").strip(),
-                         password=read_secret("Garmin password: "),
-                         prompt_mfa=lambda: read_secret("Garmin MFA code: ").strip())
-        client.login(str(root))
-        private_store(root)
-    finally:
-        os.umask(old)
+from cloud_auth import enroll_interactive
 
-def main():
-    if len(sys.argv) != 2 or not sys.stdin.isatty() or not sys.stderr.isatty():
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("token_dir", type=Path)
+    parser.add_argument("--reauthenticate", action="store_true")
+    args = parser.parse_args(argv)
+    if not sys.stdin.isatty() or not sys.stderr.isatty():
         return 2
     try:
-        from importlib import import_module, metadata
-        if metadata.version("garminconnect") != "0.3.22":
-            raise RuntimeError("unqualified client version")
-        factory = import_module("garminconnect").Garmin
-        bootstrap(factory, sys.argv[1], terminal=True, read_email=input, read_secret=getpass.getpass)
+        enroll_interactive(args.token_dir, reauthenticate=args.reauthenticate)
     except Exception:
-        print("Bootstrap failed; inspect private local setup.", file=sys.stderr)
+        print("Enrollment incomplete; use a private local terminal.", file=sys.stderr)
         return 1
-    print("Private token store created.")
+    print("Private account enrollment complete.")
     return 0
 
+
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())
