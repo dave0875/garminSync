@@ -17,18 +17,17 @@ No credentials or health artifacts belong in the repo or CI.
 
 ## Candidate pilot (local operator only, after exact-head CI passes)
 
-Use a private terminal under the GORF pilot account, after confirming the CI runner cannot read pilot or native private data (see qualification gate). Choose a reviewed exact commit from the
-draft PR; `git checkout --detach SHA` in a **separate** checkout.
-The existing GitHub Actions native deployer does not install these files.
-Do not run live commands in a CI workspace or through Actions.
+Use a private terminal under the dedicated GORF pilot account. Follow
+[the exact-revision private pilot installer](cloud-pilot-install.md), including
+its refusal gate for overlapping runner/native/pilot accounts. The existing
+GitHub Actions native deployer does not install these files. Do not run live
+commands in a CI workspace or through Actions.
 
-In the separate checkout:
+After the installer succeeds and its unit check confirms both optional
+units disabled/inactive, use the installed candidate:
 
 ```bash
-python3.12 -m venv venv
-venv/bin/python -m pip install --require-hashes --only-binary=:all: -r requirements-cloud.txt
-venv/bin/python -m pip check
-venv/bin/python -m unittest discover -s tests -p 'test_cloud*.py' -v
+cd "$HOME/.local/lib/garmin-wireless"
 venv/bin/python cloud_runner.py enroll
 venv/bin/python cloud_runner.py cycle --only activities
 venv/bin/python cloud_runner.py cycle --only wellness --days 2 --timezone America/New_York
@@ -47,9 +46,15 @@ Status counts are acquisition/publishing outcomes, not physiological
 coverage or a claim that current Garmin data exists. Success means the
 intended bounded operation completed; unsupported/unavailable and
 page limits remain visible. Regular activity polling scans the most
-recent 20 items, skips verified known IDs, and daily reconciliation
-rescans up to 100 items for original-byte revisions. Older history needs
-separate qualification and explicit catch-up; no full-history guarantee.
+recent 20 items and skips verified known IDs. Daily reconciliation freezes
+up to 100 observed IDs in a private checkpoint, refreshing at most five per
+activation and checking a soft 120-second budget between operations. It
+advances the checkpoint only after a verified immutable artifact is committed.
+Pending work resumes on the next due cycle without claiming reconciliation
+freshness; authenticated staged chunks may still publish independently. A list
+can shift during initial discovery, and one I/O operation may exceed the soft
+budget; this is neither a remote snapshot transaction nor a full-history
+guarantee. Older catch-up needs separate qualification.
 Wellness has independent one-hour cadence, using a two-day overlap by
 default. Date ranges use host timezone unless `--timezone` is specified.
 Provider/storage failure imposes a conservative global cooldown with
@@ -59,12 +64,9 @@ documentation); the USB remote must never be reused.
 
 ## Optional scheduling—staging-only pilot
 
-After successful one-shot staging and review, copy the exact candidate
-and its isolated venv into the operator-managed
-`~/.local/lib/garmin-wireless` checkout. The provided
-`cloud/systemd/garmin-wireless.{service,timer}` units are **not** installed
-or enabled by the native deployer. Inspect and locally install them under
-`~/.config/systemd/user/`, then:
+After the dedicated installer has installed the exact candidate and verified
+its staging-only units, and successful private one-shot staging and review,
+the operator may start the temporary pilot timer:
 
 ```bash
 systemctl --user daemon-reload
@@ -85,3 +87,7 @@ Rollback: `systemctl --user disable --now garmin-wireless.timer`, then
 service and files intact; leave private tokens and data in place until
 the operator decides recovery/revocation. Do not declare wireless
 production-ready until the seven-day gate in cloud-qualification.md passes.
+
+Use `cloud_semantic_parity.py` for conservative selected-field FIT parity and
+`cloud_seven_day.py` for the private seven-day evidence ledger; neither is
+a production authorization mechanism. See the qualification guide.

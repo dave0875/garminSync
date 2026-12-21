@@ -73,7 +73,18 @@ for required in "$repo_root/garmin_sync.py" "$repo_root/garmin_fit_inspect.py" \
 done
 
 /usr/bin/python3 -m py_compile "$repo_root/garmin_sync.py" "$repo_root/garmin_fit_inspect.py" "$ui_source"
-PYTHONPATH="$repo_root" "$target_root/venv/bin/python3" -m unittest discover -s "$repo_root/tests" -v
+PYTHONPATH="$repo_root" "$target_root/venv/bin/python3" -m unittest discover -s "$repo_root/tests" -p test_sync.py -v
+PYTHONPATH="$repo_root" "$target_root/venv/bin/python3" -m unittest discover -s "$repo_root/tests" -p test_ui.py -v
+
+# Native readiness may contain private device/state metadata. Preserve the
+# existing exit-code gate but never print the full payload into Actions logs.
+native_readiness() {
+  if [[ -n "${GITHUB_ACTIONS:-}" || "${1:-}" == quiet ]]; then
+    /usr/bin/python3 "$target_root/garmin_sync.py" readiness >/dev/null 2>&1
+  else
+    /usr/bin/python3 "$target_root/garmin_sync.py" readiness
+  fi
+}
 
 expected_sdk="$(sed -n 's/^garmin-fit-sdk==//p' "$repo_root/requirements.txt")"
 [[ -n "$expected_sdk" ]] || { echo "Unable to determine Garmin FIT SDK requirement." >&2; exit 66; }
@@ -164,7 +175,8 @@ if (( runtime_changed == 0 && sdk_changed == 0 && legacy_changed == 0 )); then
   echo "No installed Garmin sync runtime change; leaving garmin-sync.service undisturbed."
   install_ui_companion
   /usr/bin/systemctl --user is-active --quiet garmin-sync.service
-  /usr/bin/python3 "$target_root/garmin_sync.py" readiness
+  native_readiness
+  echo "Native readiness passed."
   exit 0
 fi
 
@@ -288,7 +300,7 @@ mv -f -- "$build_tmp" "$target_root/build.json"
 
 ready=0
 for _ in {1..30}; do
-  if GARMIN_SYNC_EXPECT_COMMIT="$commit" /usr/bin/python3 "$target_root/garmin_sync.py" readiness >/dev/null; then
+  if GARMIN_SYNC_EXPECT_COMMIT="$commit" native_readiness quiet; then
     ready=1
     break
   fi
@@ -296,12 +308,13 @@ for _ in {1..30}; do
 done
 if (( ready == 0 )); then
   echo "Deployment failed application-level readiness for $commit." >&2
-  GARMIN_SYNC_EXPECT_COMMIT="$commit" /usr/bin/python3 "$target_root/garmin_sync.py" readiness || true
+  GARMIN_SYNC_EXPECT_COMMIT="$commit" native_readiness || true
   rollback 1
   exit 1
 fi
 
-GARMIN_SYNC_EXPECT_COMMIT="$commit" /usr/bin/python3 "$target_root/garmin_sync.py" readiness
+GARMIN_SYNC_EXPECT_COMMIT="$commit" native_readiness
+echo "Native readiness passed."
 install_ui_companion
 rollback_armed=0
 trap - ERR INT TERM

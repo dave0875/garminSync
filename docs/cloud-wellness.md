@@ -45,6 +45,13 @@ network serialization. No real account identifiers or wellness results are
 used in tests. The offline test suite validates method dispatch, independent
 metric progress, missing versus zero, abort behavior, and immutable staging.
 
+Wellness acquisition also holds an exclusive local directory lock across
+the scan. After interruption, it recovers only recognized owner-private
+pending names; a crash between hardlink and unlink leaves the immutable
+canonical artifact intact. Unexpected links or permissions stop acquisition
+before requests, rather than deleting questionable files. Directory fsync
+follows cleanup. See [crash recovery](cloud-crash-recovery.md) for limitations.
+
 Live response schemas, server quotas, token handling, actual endpoint
 coverage, complete USB parity, and verified Drive publication require the
 separate integration/qualification gates. Do not infer device capability or

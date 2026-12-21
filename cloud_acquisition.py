@@ -7,10 +7,12 @@ from contextlib import contextmanager
 import fcntl
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import re
 import stat
+import time
 import uuid
 import zipfile
 
@@ -20,6 +22,9 @@ MAX_STAGED_ENTRIES = 100_000
 _ARTIFACT = re.compile(r"([1-9][0-9]{0,18})-([0-9a-f]{64})[.]fit")
 _PART = re.compile(r"[.]cloud-activity-part-[0-9a-f]{32}")
 _LOCK_NAME = ".cloud-activity.lock"
+_RECONCILE_STATE = ".cloud-reconcile.json"
+_MAX_RECONCILE_IDS = 100
+_MAX_RECONCILE_STATE_BYTES = 32 * 1024
 
 
 def fit_crc(data):
@@ -300,3 +305,144 @@ def acquire(client, destination, download, *, page_size=20, max_pages=5,
             if len(activities) < page_size:
                 return result()
     return result(page_limit=True)
+
+
+
+def _valid_activity_id(aid):
+    return type(aid) is int and 1 <= aid <= MAX_ACTIVITY_ID
+
+
+def _load_reconcile(root, page_size, max_pages):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    try:
+        fd = os.open(_RECONCILE_STATE, flags, dir_fd=root)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        _private_file(info)
+        if info.st_size > _MAX_RECONCILE_STATE_BYTES:
+            raise ValueError("reconciliation checkpoint too large")
+        raw = stream.read(_MAX_RECONCILE_STATE_BYTES + 1)
+        if len(raw) != info.st_size:
+            raise ValueError("reconciliation checkpoint size mismatch")
+    try:
+        state = json.loads(raw)
+        if (not isinstance(state, dict) or set(state) != {
+                "version", "page_size", "max_pages", "page_limit_reached", "remaining", "completed"}
+                or type(state["version"]) is not int or state["version"] != 1
+                or type(state["page_size"]) is not int or state["page_size"] != page_size
+                or type(state["max_pages"]) is not int or state["max_pages"] != max_pages
+                or type(state["page_limit_reached"]) is not bool
+                or not isinstance(state["remaining"], list) or not isinstance(state["completed"], list)):
+            raise ValueError
+        ids = list(state["remaining"])
+        for entry in state["completed"]:
+            if (not isinstance(entry, list) or len(entry) != 2 or not _valid_activity_id(entry[0])
+                    or not isinstance(entry[1], str) or not re.fullmatch(r"[0-9a-f]{64}", entry[1])):
+                raise ValueError
+            ids.append(entry[0])
+        if (len(ids) > page_size * max_pages or not all(_valid_activity_id(aid) for aid in ids)
+                or len(set(ids)) != len(ids)):
+            raise ValueError
+    except (ValueError, TypeError, UnicodeError):
+        # The checkpoint contains private IDs, never include parser details.
+        raise ValueError("invalid reconciliation checkpoint") from None
+    return state
+
+
+def _save_reconcile(root, state):
+    # Reuse reserved private part-name recovery under the same exclusive lock.
+    # Atomic replace commits only after the immutable FIT has been fsynced.
+    part = f".cloud-activity-part-{uuid.uuid4().hex}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(part, flags, 0o600, dir_fd=root)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(state, stream, separators=(",", ":"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(part, _RECONCILE_STATE, src_dir_fd=root, dst_dir_fd=root)
+        os.fsync(root)
+    finally:
+        try:
+            os.unlink(part, dir_fd=root)
+        except FileNotFoundError:
+            pass
+
+
+def _reconcile_snapshot(client, page_size, max_pages):
+    # Record exact IDs, not offsets to resume against a mutable remote listing.
+    remaining = []
+    seen = set()
+    page_limit = True
+    for page in range(max_pages):
+        activities = client.get_activities(page * page_size, page_size)
+        if not isinstance(activities, list) or len(activities) > page_size:
+            raise ValueError("invalid activity page")
+        for activity in activities:
+            aid = activity.get("activityId") if isinstance(activity, dict) else None
+            if not _valid_activity_id(aid):
+                raise ValueError("invalid activity ID")
+            if aid not in seen:
+                remaining.append(aid)
+                seen.add(aid)
+        if len(activities) < page_size:
+            page_limit = False
+            break
+    return {"version": 1, "page_size": page_size, "max_pages": max_pages,
+            "page_limit_reached": page_limit, "remaining": remaining, "completed": []}
+
+
+def reconcile(client, destination, download, *, page_size=20, max_pages=5,
+              max_downloads=5, max_seconds=120, validate=None):
+    """Refresh a frozen, bounded activity-ID snapshot in restartable batches.
+
+    This is not a remote snapshot transaction or full-history guarantee. A
+    provider listing may shift during page discovery; recent polling and the
+    next sweep discover new/reordered IDs. Once captured, no pending ID is
+    dropped on retry or silently skipped when an export fails. `max_seconds`
+    is a soft budget checked between operations, not an I/O timeout.
+    """
+    if (type(page_size) is not int or not 1 <= page_size <= _MAX_RECONCILE_IDS
+            or type(max_pages) is not int or not 1 <= max_pages <= _MAX_RECONCILE_IDS
+            or page_size * max_pages > _MAX_RECONCILE_IDS
+            or type(max_downloads) is not int or not 1 <= max_downloads <= _MAX_RECONCILE_IDS
+            or type(max_seconds) is not int or not 1 <= max_seconds <= 600):
+        raise ValueError("invalid reconciliation bounds")
+    deadline = time.monotonic() + max_seconds
+    written = downloaded = 0
+    with _private_root(destination) as root, _staging_lock(root):
+        _index_artifacts(root)  # recover any abandoned private part names
+        state = _load_reconcile(root, page_size, max_pages)
+        if state is None:
+            state = _reconcile_snapshot(client, page_size, max_pages)
+            _save_reconcile(root, state)
+        # Make at least one ID of progress even when listing or startup used
+        # the soft budget, then return bounded pending rather than restarting.
+        while state["remaining"] and downloaded < max_downloads:
+            if downloaded and time.monotonic() >= deadline:
+                break
+            aid = state["remaining"][0]
+            data = original_fit(download(aid))
+            if validate is not None:
+                validate(data)
+            if _publish(root, aid, data):
+                written += 1
+            downloaded += 1
+            state["completed"].append([aid, hashlib.sha256(data).hexdigest()])
+            del state["remaining"][0]
+            _save_reconcile(root, state)
+        pending = len(state["remaining"])
+        if not pending:
+            # Every completed ID was previously validated and committed. Verify
+            # that the same private bytes still exist before reporting success.
+            # SHA-256 equality to those validated bytes is sufficient here.
+            for aid, digest in state["completed"]:
+                if hashlib.sha256(_read_artifact(root, f"{aid}-{digest}.fit")).hexdigest() != digest:
+                    raise ValueError("reconciled artifact mismatch")
+            os.unlink(_RECONCILE_STATE, dir_fd=root)
+            os.fsync(root)
+        return {"written": written, "downloaded": downloaded, "skipped": 0,
+                "pending": pending, "page_limit_reached": state["page_limit_reached"],
+                "download_limit_reached": bool(pending)}

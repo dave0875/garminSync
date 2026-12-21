@@ -4,6 +4,7 @@ The earlier unbound bootstrap is superseded by cloud_auth.enroll_interactive;
 both entrypoints now enforce the same private, locked account binding.
 """
 import argparse
+import os
 from pathlib import Path
 import sys
 
@@ -15,6 +16,8 @@ def main(argv=None):
     parser.add_argument("token_dir", type=Path)
     parser.add_argument("--reauthenticate", action="store_true")
     args = parser.parse_args(argv)
+    if any(name in os.environ for name in ("CI", "GITHUB_ACTIONS", "RUNNER_NAME")):
+        return 2
     if not sys.stdin.isatty() or not sys.stderr.isatty():
         return 2
     try:

@@ -26,6 +26,8 @@ class Inventory:
     by_id: dict = field(default_factory=lambda: defaultdict(set))
     errors: Counter = field(default_factory=Counter)
     observed: int = 0
+    # Only populated by the separately opted-in semantic diagnostic.
+    decoded: dict = field(default_factory=dict, repr=False)
 
     def summary(self):
         return {
@@ -42,10 +44,10 @@ def _signature(info):
             info.st_mtime_ns, info.st_ctime_ns)
 
 
-def _hash_regular(filename, before):
+def _hash_regular(filename, before, *, capture=False, max_bytes=MAX_FILE_BYTES):
     if not stat.S_ISREG(before.st_mode):
         raise ValueError("not_regular")
-    if not 0 < before.st_size <= MAX_FILE_BYTES:
+    if not 0 < before.st_size <= max_bytes:
         raise ValueError("invalid_size")
     # No following symlink leaves, nor blocking on an unexpected FIFO if
     # the directory changes after enumeration. Requires a trusted local
@@ -57,19 +59,23 @@ def _hash_regular(filename, before):
             raise ValueError("changed")
         digest = hashlib.sha256()
         read = 0
+        data = bytearray() if capture else None
         while block := stream.read(1024 * 1024):
             read += len(block)
-            if read > MAX_FILE_BYTES:
+            if read > max_bytes:
                 raise ValueError("invalid_size")
             digest.update(block)
+            if capture:
+                data.extend(block)
         if read != before.st_size or _signature(os.fstat(stream.fileno())) != _signature(opened):
             raise ValueError("changed")
     if _signature(filename.lstat()) != _signature(before):
         raise ValueError("changed")
-    return digest.hexdigest()
+    return (digest.hexdigest(), data) if capture else digest.hexdigest()
 
 
-def _scan(root, *, cloud=False):
+def _scan(root, *, cloud=False, summarize=None, max_files=MAX_FILES,
+          max_entries=MAX_ENTRIES, max_bytes=MAX_FILE_BYTES, total_bytes=None):
     result = Inventory()
     try:
         info = root.lstat()
@@ -84,11 +90,12 @@ def _scan(root, *, cloud=False):
         result.errors["directory_unreadable"] += 1
 
     entries = 0
+    read_bytes = 0
     for directory, subdirs, files in os.walk(root, followlinks=False, onerror=walk_error):
         subdirs.sort()
         files.sort()
         entries += len(subdirs) + len(files)
-        if entries > MAX_ENTRIES:
+        if entries > max_entries:
             result.errors["entry_limit_reached"] += 1
             break
         # Do not silently treat skipped directory symlinks as proof of coverage.
@@ -105,7 +112,7 @@ def _scan(root, *, cloud=False):
             if not name.lower().endswith(".fit"):
                 continue
             result.observed += 1
-            if result.observed > MAX_FILES:
+            if result.observed > max_files:
                 result.errors["file_limit_reached"] += 1
                 return result
             path = Path(directory) / name
@@ -114,7 +121,16 @@ def _scan(root, *, cloud=False):
                 result.errors["invalid_cloud_name"] += 1
                 continue
             try:
-                digest = _hash_regular(path, path.lstat())
+                before = path.lstat()
+                if total_bytes is not None:
+                    read_bytes += before.st_size
+                    if read_bytes > total_bytes:
+                        result.errors["byte_budget_reached"] += 1
+                        return result
+                if summarize is None:
+                    digest = _hash_regular(path, before, max_bytes=max_bytes)
+                else:
+                    digest, data = _hash_regular(path, before, capture=True, max_bytes=max_bytes)
             except OSError:
                 result.errors["file_unreadable"] += 1
                 continue
@@ -128,6 +144,13 @@ def _scan(root, *, cloud=False):
                     continue
                 result.by_id[aid].add(digest)
             result.counts[digest] += 1
+            if summarize is not None and digest not in result.decoded:
+                try:
+                    result.decoded[digest] = summarize(data)
+                except Exception:
+                    # Decoder errors may contain private data. Count only.
+                    result.errors["semantic_decode_failed"] += 1
+                    result.decoded[digest] = None
     # The root must still be the same directory after the scan. This is
     # not an atomic snapshot: operators must keep both inputs quiescent.
     try:

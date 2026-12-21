@@ -1,4 +1,5 @@
 import datetime as dt
+import fcntl
 import json
 import os
 import tempfile
@@ -134,7 +135,8 @@ class WellnessTests(unittest.TestCase):
             root = Path(d)
             public = root / "public"
             public.mkdir(mode=0o755)
-            public.chmod(0o755)  # independent of CI's restrictive umask
+            # The GORF job deliberately uses umask 077.
+            public.chmod(0o755)
             with self.assertRaises(ValueError):
                 acquire_wellness({}, public, DAY, DAY)
             private = root / "private"
@@ -156,6 +158,63 @@ class WellnessTests(unittest.TestCase):
             self.assertEqual(target.read_bytes(), original)
             self.assertTrue(artifact.is_symlink())
             self.assertFalse(list(private.glob(".pending-*")))
+
+    def test_recovers_abandoned_pending_name_after_link(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            fetchers = {"sleep": lambda _: {"synthetic": 1}}
+            self.assertEqual(acquire_wellness(fetchers, root, DAY, DAY)[0]["status"], "written")
+            artifact, = root.glob("*.json")
+            original = artifact.read_bytes()
+            # Process killed after canonical link but before temp-name unlink.
+            pending = root / (".pending-" + "a" * 32)
+            os.link(artifact, pending)
+            self.assertEqual(artifact.stat().st_nlink, 2)
+            # Older candidate also used private eight-character temp names.
+            legacy = root / ".pending-abcd_123"
+            legacy.write_bytes(b"incomplete synthetic data")
+            legacy.chmod(0o600)
+            rows = acquire_wellness(fetchers, root, DAY, DAY)
+            self.assertEqual(rows[0]["status"], "unchanged")
+            self.assertEqual(artifact.read_bytes(), original)
+            self.assertEqual(artifact.stat().st_nlink, 1)
+            self.assertFalse(pending.exists())
+            self.assertFalse(legacy.exists())
+
+    def test_unrecognized_pending_hardlink_fails_without_mutation(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            unrelated = root / "unrelated"
+            unrelated.write_bytes(b"synthetic")
+            unrelated.chmod(0o600)
+            pending = root / (".pending-" + "b" * 32)
+            os.link(unrelated, pending)
+            with self.assertRaisesRegex(ValueError, "unrecognized pending"):
+                acquire_wellness({"sleep": lambda _: self.fail("unexpected request")}, root, DAY, DAY)
+            self.assertEqual(unrelated.stat().st_nlink, 2)
+            self.assertTrue(pending.exists())
+
+    def test_unsafe_pending_symlink_fails_without_mutation(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            unrelated = root / "unrelated"
+            unrelated.write_bytes(b"synthetic")
+            pending = root / (".pending-" + "c" * 32)
+            pending.symlink_to(unrelated)
+            with self.assertRaisesRegex(ValueError, "invalid pending"):
+                acquire_wellness({}, root, DAY, DAY)
+            self.assertTrue(pending.is_symlink())
+            self.assertEqual(unrelated.read_bytes(), b"synthetic")
+
+    def test_directory_lock_rejects_overlapping_wellness_writer(self):
+        with tempfile.TemporaryDirectory() as d:
+            fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaises(BlockingIOError):
+                    acquire_wellness({"sleep": lambda _: self.fail("unexpected request")}, d, DAY, DAY)
+            finally:
+                os.close(fd)
 
     def test_payload_invalid_and_too_large_are_not_published(self):
         with tempfile.TemporaryDirectory() as d:

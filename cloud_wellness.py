@@ -4,12 +4,15 @@ The caller owns account binding, authentication and scheduling. This module
 does not import an optional network dependency or perform I/O on import.
 """
 import datetime as dt
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
-import tempfile
+import uuid
 
 # Method signatures checked against release 0.3.22, commit 453af062.
 # A daily request is used even for range-capable endpoints to preserve date
@@ -27,6 +30,11 @@ _METHODS = {
 }
 METRICS = tuple(_METHODS)
 MAX_JSON_BYTES = 32 * 1024 * 1024
+MAX_STAGING_ENTRIES = 100_000
+# Also recognize the eight-character private tempfile suffix used by the
+# preceding draft candidate. Only owner-private reserved files are recovered.
+_PENDING = re.compile(r"\.pending-(?:[0-9a-f]{32}|[a-z0-9_]{8})")
+_ARTIFACT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}-[a-z][a-z0-9_]{0,63}-[0-9a-f]{64}\.json")
 
 
 class WellnessAcquisitionStopped(RuntimeError):
@@ -61,11 +69,71 @@ def _private_root(destination):
     if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
             or stat.S_IMODE(info.st_mode) & 0o077):
         raise ValueError("wellness staging directory must be private and owned")
+    for parent in root.parents:
+        info = parent.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.getuid())
+                or (info.st_mode & 0o022 and not
+                    (info.st_uid == 0 and info.st_mode & stat.S_ISVTX))):
+            raise PermissionError("untrusted wellness staging ancestor")
     return root
 
 
+@contextmanager
+def _staging_lock(root):
+    """Serialize wellness writers on a private local Linux directory inode."""
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise PermissionError("invalid wellness staging directory")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _private_pending(info):
+    return (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+            and info.st_mode & 0o077 == 0 and info.st_nlink in (1, 2))
+
+
+def _recover_pending(dirfd):
+    """Remove abandoned reserved names; never remove the canonical artifact.
+
+    A crash between link and unlink leaves an inode with two links. Only
+    unlink a recognized private pending name when its other link is the
+    matching canonical artifact inside this directory. An unexpected link,
+    symlink, unsafe ownership, or permission anomaly fails closed.
+    """
+    pending, canonical = [], {}
+    with os.scandir(dirfd) as entries:
+        for index, entry in enumerate(entries, 1):
+            if index > MAX_STAGING_ENTRIES:
+                raise ValueError("wellness staging entry limit exceeded")
+            if _PENDING.fullmatch(entry.name):
+                info = entry.stat(follow_symlinks=False)
+                if not _private_pending(info):
+                    raise ValueError("invalid pending wellness artifact")
+                pending.append((entry.name, info))
+            elif _ARTIFACT.fullmatch(entry.name):
+                info = entry.stat(follow_symlinks=False)
+                canonical.setdefault((info.st_dev, info.st_ino), []).append(info)
+    # Validate every pending name before mutating anything. Unexpected
+    # hardlinks must be resolved explicitly by a private local operator.
+    for _, info in pending:
+        if info.st_nlink == 2:
+            others = canonical.get((info.st_dev, info.st_ino), [])
+            if len(others) != 1 or not _private_pending(others[0]) or others[0].st_nlink != 2:
+                raise ValueError("unrecognized pending wellness link")
+    for name, _ in pending:
+        os.unlink(name, dir_fd=dirfd)
+    if pending:
+        os.fsync(dirfd)
+
+
 def _store(root, target, data):
-    fd, name = tempfile.mkstemp(dir=root, prefix=".pending-")
+    name = root / f".pending-{uuid.uuid4().hex}"
+    fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
@@ -93,6 +161,11 @@ def _store(root, target, data):
             return "unchanged"
     finally:
         os.unlink(name)
+        dirfd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(dirfd)
+        finally:
+            os.close(dirfd)
 
 
 def acquire_wellness(fetchers, destination, start, end, *, fatal_errors=(),
@@ -112,6 +185,12 @@ def acquire_wellness(fetchers, destination, start, end, *, fatal_errors=(),
     if not 1 <= days <= 31:
         raise ValueError("date range must contain 1–31 days")
     root = _private_root(destination)
+    with _staging_lock(root) as dirfd:
+        _recover_pending(dirfd)
+        return _acquire(fetchers, root, start, days, fatal_errors, unavailable_errors)
+
+
+def _acquire(fetchers, root, start, days, fatal_errors, unavailable_errors):
     results = []
     for offset in range(days):
         day = (start + dt.timedelta(days=offset)).isoformat()

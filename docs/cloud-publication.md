@@ -53,6 +53,43 @@ Garmin token, marker, FIT, wellness payload, or private receipt.
    is an explicit separate operator decision. Google's shared rclone OAuth
    client retirement is documented by rclone; do not use it by default.
 
+## One-shot verification then explicit scheduled publication
+
+After the isolated pilot installer, successful local enrollment, one-shot
+activity/wellness staging and identity checks, create a private (0600)
+`$HOME/.config/garmin-wireless/publication.json`. Use the actual absolute
+configuration path, enrolled folder ID and proof digest locally. The schema is:
+
+```json
+{"config_path":"/absolute/private/path/rclone.conf","folder_id":"APPROVED_FOLDER_ID","marker_sha256":"APPROVED_MARKER_SHA256"}
+```
+
+These are placeholders, not working credentials. Run as the pilot account:
+
+```bash
+cd "$HOME/.local/lib/garmin-wireless"
+venv/bin/python cloud_runner.py cycle --only publish --publish-config "$HOME/.config/garmin-wireless/publication.json"
+venv/bin/python cloud_runner.py status
+```
+
+Repeat only when the runner says the publication stage is due, until pending
+is zero. If any identity, upload or downloaded-content verification fails,
+stop; do not point the adapter at a native folder or turn off checks. After
+private review of the successful one-shot and explicit publication approval,
+a local operator can add a user-service override (preview first with the unit
+stopped). Substitute the chosen IANA calendar timezone if different:
+
+```ini
+[Service]
+ExecStart=
+ExecStart=%h/.local/lib/garmin-wireless/venv/bin/python %h/.local/lib/garmin-wireless/cloud_runner.py cycle --timezone America/New_York --publish-config %h/.config/garmin-wireless/publication.json
+```
+
+Verify the actual installed unit and override locally with `systemd-analyze
+--user verify` and reload the user manager. Enable the temporary pilot timer
+only after these checks and the supervised one-shot pass. This is a pilot,
+not production acceptance. Keep detailed operator outputs private.
+
 ## Python interface and guarantees
 
 ```python
