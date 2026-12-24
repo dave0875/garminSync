@@ -1,4 +1,4 @@
-name: CI/CD
+name: Validate and deploy
 
 on:
   pull_request:
@@ -19,49 +19,14 @@ permissions:
 
 jobs:
   test:
-    # Do not schedule untrusted fork code on the bare-metal runner.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, Linux, X64, gorf, garmin-sync]
+    name: PR Qualification
+    runs-on: [self-hosted, Linux, X64, garmin-sync-ci-onevm]
     timeout-minutes: 10
     steps:
-      - name: Require GORF self-hosted runner
-        env:
-          RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: |
-          test "$RUNNER_ENVIRONMENT" = self-hosted
-          test "$RUNNER_NAME" = garmin-sync-gorf
-          test "$(hostname -s | tr '[:lower:]' '[:upper:]')" = GORF
-      - name: Report local pilot isolation prerequisites (no private file access)
-        run: |
-          set -euo pipefail
-          # Read only account identity and kernel/process admission metadata.
-          # No personal HOME, credentials, health files, or service logs.
-          if [[ "$(id -u)" = "$(id -u dbarker)" ]]; then
-            echo "native_runner_distinct_uid=no"
-            if systemctl --user is-active --quiet garmin-sync.service >/dev/null 2>&1; then
-              echo "native_service_active=yes"
-            else
-              echo "native_service_active=not_verified"
-            fi
-          else
-            echo "native_runner_distinct_uid=yes"
-            echo "native_service_active=not_verified"
-          fi
-          if [[ "$(awk '/^NoNewPrivs:/ {print $2}' /proc/self/status)" = 1 ]]; then
-            echo "runner_no_new_privileges=yes"
-          else
-            echo "runner_no_new_privileges=no"
-          fi
-          if id -Gn | tr ' ' '\n' | grep -Exq 'root|sudo|wheel|admin|docker|lxd|incus|libvirt|disk'; then
-            echo "runner_privileged_group_present=yes"
-          else
-            echo "runner_privileged_group_present=no"
-          fi
-          echo "pilot_isolation=requires_independent_local_review"
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
       - name: Install test dependencies
@@ -127,17 +92,15 @@ jobs:
 
   deploy:
     needs: test
-    if: >-
-      github.repository == 'dave0875/garminSync' &&
-      github.ref == 'refs/heads/main' &&
-      (github.event_name == 'push' || inputs.confirm == 'DEPLOY_GORF')
+    # Native release remains disabled until the shared controller profile and private release boundary are qualified.
+    if: ${{ false }}
     runs-on: [self-hosted, Linux, X64, gorf, garmin-sync]
     timeout-minutes: 15
     concurrency:
       group: garmin-sync-gorf-deployment
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - name: Require GORF self-hosted runner
