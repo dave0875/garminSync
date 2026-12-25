@@ -1,13 +1,111 @@
 import contextlib
 import io
+import hashlib
 import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from cloud_runner import execute_cycle, private_dir, runner_lock, read_private_json, main
+from cloud_runner import (execute_cycle, private_dir, runner_lock, read_private_json, save_state, main,
+                          begin_stage, finish_stage, admit_stage, bound_publication,
+                          quarantine_stage, STAGE_ADMISSION)
 
 class RunnerTests(unittest.TestCase):
+    def stage_file(self, root, data=b"synthetic FIT"):
+        folder = private_dir(root / "activities", create=True)
+        path = folder / ("123-" + hashlib.sha256(data).hexdigest() + ".fit")
+        path.write_bytes(data)
+        path.chmod(0o600)
+        return path
+
+    def test_uncommitted_session_blocks_both_future_auth_and_publish_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d); account = "a" * 64
+            config = {"config_path": "/private/rclone.conf", "folder_id": "test", "marker_sha256": "c" * 64,
+                      "account_sha256": account, "state_root": str(root)}
+            with patch("cloud_runner.stage_binding", return_value=account):
+                with self.assertRaises(PermissionError):
+                    bound_publication(root, config)
+                begin_stage(root, account)
+                file = self.stage_file(root)
+                self.assertEqual(read_private_json(root / STAGE_ADMISSION)["state"], "pending")
+                with self.assertRaises(PermissionError):
+                    begin_stage(root, account)
+                with self.assertRaises(PermissionError):
+                    bound_publication(root, config)
+                quarantine_stage(root)
+                self.assertFalse(file.exists())
+                self.assertEqual(len(list(root.glob("quarantine-*/activities/*.fit"))), 1)
+                with self.assertRaises(PermissionError):
+                    bound_publication(root, config)
+                begin_stage(root, account)
+                self.stage_file(root)
+                finish_stage(root, account)
+                bound_publication(root, config)
+                for wrong in ({**config, "account_sha256": "b" * 64}, {**config, "state_root": "/other"}):
+                    with self.assertRaises(PermissionError):
+                        bound_publication(root, wrong)
+                self.stage_file(root, b"another unadmitted artifact")
+                with self.assertRaises(PermissionError):
+                    bound_publication(root, config)
+
+    def test_existing_unadmitted_files_and_changed_account_are_never_promoted(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d); account = "a" * 64
+            self.stage_file(root)
+            with self.assertRaises(PermissionError):
+                begin_stage(root, account)
+            with patch("cloud_runner.stage_binding", return_value=account):
+                quarantine_stage(root)
+            begin_stage(root, account)
+            self.stage_file(root)
+            with patch("cloud_runner.stage_binding", return_value="b" * 64), self.assertRaises(PermissionError):
+                finish_stage(root, account)
+            with self.assertRaises(PermissionError):
+                admit_stage(root, account)
+
+    def test_runtime_failure_refuses_live_operation_before_private_paths(self):
+        with patch.dict(os.environ, {}, clear=True), \
+                patch("cloud_pilot_install.runtime_admission", side_effect=PermissionError), \
+                patch("cloud_runner.private_dir") as directory:
+            self.assertEqual(main(["cycle"]), 1)
+            directory.assert_not_called()
+
+    def test_cli_final_identity_failure_cannot_be_blessed_by_later_cycle(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d); account = "a" * 64
+            config = root / "publication.json"
+            config.write_text(__import__("json").dumps({"config_path": str(root / "rclone.conf"),
+                "folder_id": "test", "marker_sha256": "c" * 64, "account_sha256": account,
+                "state_root": str(root)}))
+            config.chmod(0o600)
+            @contextlib.contextmanager
+            def changed_account(*args, **kwargs):
+                yield object()
+                raise PermissionError("synthetic account changed after download")
+            def acquisition():
+                self.stage_file(root)
+                private_dir(root / "wellness", create=True)
+                return {"written": 1}, True
+            with patch.dict(os.environ, {}, clear=True), \
+                    patch("cloud_pilot_install.runtime_admission"), \
+                    patch("cloud_runner.DEFAULT_ROOT", root), \
+                    patch("cloud_runner.stage_binding", return_value=account), \
+                    patch("cloud_auth.authenticated_client", side_effect=changed_account) as auth, \
+                    patch("cloud_runner.provider_operations", return_value={"activities": acquisition}), \
+                    patch("cloud_publish.publish") as publish, \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(main(["cycle", "--only", "activities"]), 1)
+                self.assertEqual(read_private_json(root / STAGE_ADMISSION)["state"], "pending")
+                self.assertEqual(auth.call_count, 1)
+                # Simulate operator resetting/recovering only runner freshness:
+                # the independent admission gate must still refuse publication.
+                save_state(root, {})
+                self.assertEqual(main(["cycle", "--only", "publish", "--publish-config", str(config)]), 1)
+                publish.assert_not_called()
+                save_state(root, {})
+                self.assertEqual(main(["cycle", "--only", "activities"]), 1)
+                self.assertEqual(auth.call_count, 1)
     def test_rest_day_still_acquires_wellness(self):
         with tempfile.TemporaryDirectory() as d:
             calls = []

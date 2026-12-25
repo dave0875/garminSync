@@ -33,7 +33,7 @@ After the exact candidate passes and the audit is complete, root installs `/etc/
 }
 ```
 
-The installer verifies root ownership/no writable ancestors, strict receipt identity, actual loaded fragment bytes and controller bytes, an enabled active timer, no unit drop-ins and root service routing. The receipt is a root operator's attestation of actual CI/host evidence, not a claim that the pilot can independently authenticate historical Actions logs or prove all isolation from its unprivileged account. Refuse a stale receipt after any controller, unit, candidate revision or account change; independently re-audit before replacing it. The previous `--runner-unit` mode remains available only for separately established distinct, nonprivileged persistent-runner isolation; it cannot be used as a same-UID exception or shortcut.
+The installer verifies root ownership/no writable ancestors, strict receipt identity, actual loaded fragment bytes and controller bytes, an enabled active timer, no unit drop-ins and root service routing. The receipt is a root operator's attestation of actual CI/host evidence, not a claim that the pilot can independently authenticate historical Actions logs or prove all isolation from its unprivileged account. Refuse a stale receipt after any controller, unit, candidate revision or account change; independently re-audit before replacing it. The previous `--runner-unit` installer mode remains available for offline staging only, with separately established distinct, nonprivileged persistent-runner isolation. Live entrypoints require the current shared-onevm receipt on every operation. Revoke the receipt and stop the pilot if any legacy runner is enabled again.
 
 ## Installation after all preconditions pass
 

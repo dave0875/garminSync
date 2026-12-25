@@ -39,6 +39,29 @@ another account. Default private state is `~/.local/state/garmin-wireless`;
 enrollment creates the token store. Never paste credentials into chat or
 logs. If explicit same-account reauthentication is needed, stop timers
 first and run `venv/bin/python cloud_runner.py enroll --reauthenticate`.
+Every live enrollment, acquisition and publication command rechecks the
+installed exact-revision root-owned one-VM isolation receipt, effective pilot
+UID, controller and unit identity. A checkout or stale receipt cannot enroll.
+The controller/units and legacy-runner retirement must continue to be maintained
+by the root operator; revoke the receipt after changes until re-audited.
+
+The acquisition stage is marked `pending` durably before provider operations.
+Only a successful final bound-account check and token persistence can commit
+the actual content-addressed inventory for publication. Failed or interrupted
+finalization leaves the stage ineligible for both further acquisition and
+publication, even after a new login. In a private terminal, after investigating
+and stopping the timer, recover by preserving all staged data and checkpoint
+history rather than deleting or blessing it:
+
+```bash
+venv/bin/python cloud_runner.py quarantine-stage --confirm PRESERVE_UNVERIFIED_STAGE
+venv/bin/python cloud_runner.py cycle --only activities
+```
+
+Quarantine is local, immutable-to-the-workflow storage, never a source for
+automatic upload. A subsequent new acquisition must finalize its own account
+session. Activity FIT validation requires actual session and activity records,
+not merely a matching file identifier or CRC.
 Generic failures are sanitized; consult local operator diagnosis instead
 of enabling verbose provider logs.
 

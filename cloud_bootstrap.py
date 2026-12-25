@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 
 from cloud_auth import enroll_interactive
+from cloud_pilot_install import runtime_admission
 
 
 def main(argv=None):
@@ -21,6 +22,9 @@ def main(argv=None):
     if not sys.stdin.isatty() or not sys.stderr.isatty():
         return 2
     try:
+        runtime_admission()
+        if args.token_dir != Path.home() / ".local/state/garmin-wireless/tokens":
+            raise PermissionError("live enrollment requires the installed private state root")
         enroll_interactive(args.token_dir, reauthenticate=args.reauthenticate)
     except Exception:
         print("Enrollment incomplete; use a private local terminal.", file=sys.stderr)

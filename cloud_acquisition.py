@@ -107,6 +107,22 @@ def validate_activity_fit(data):
     ids = messages.get("file_id_mesgs", [])
     if len(ids) != 1 or ids[0].get("type") not in ("activity", 4):
         raise ValueError("FIT is not an activity")
+    # file_id alone is a valid FIT container, not a recorded workout. The
+    # activity message and session inventory must actually describe it.
+    sessions = messages.get("session_mesgs", [])
+    activities = messages.get("activity_mesgs", [])
+    if (not sessions or len(activities) != 1
+            or activities[0].get("timestamp") is None
+            or activities[0].get("num_sessions") != len(sessions)):
+        raise ValueError("FIT lacks coherent activity and session records")
+    import math
+    for session in sessions:
+        if (session.get("start_time") is None or session.get("timestamp") is None
+                or session.get("sport") is None
+                or any(type(session.get(key)) not in (int, float)
+                       or not math.isfinite(session[key]) or session[key] < 0
+                       for key in ("total_timer_time", "total_elapsed_time"))):
+            raise ValueError("FIT lacks usable recorded session fields")
 
 
 def _trusted_dir(info, *, private=False):

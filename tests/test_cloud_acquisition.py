@@ -2,6 +2,7 @@ import hashlib
 import importlib.util
 import io
 import os
+import struct
 import tempfile
 import unittest
 from pathlib import Path
@@ -219,6 +220,19 @@ class CloudTests(unittest.TestCase):
     def test_real_sdk_activity_type(self):
         # One minimal file_id definition and one data message (type enum 4).
         definition = bytes([0x40, 0, 0, 0, 0, 1, 0, 1, 0])
-        validate_activity_fit(fit(definition + bytes([0, 4])))
+        with self.assertRaisesRegex(ValueError, "lacks coherent"):
+            validate_activity_fit(fit(definition + bytes([0, 4])))
         with self.assertRaisesRegex(ValueError, "not an activity"):
             validate_activity_fit(fit(definition + bytes([0, 2])))
+        def define(local, global_id, fields):
+            return bytes([0x40 | local, 0, 0]) + struct.pack("<H", global_id) + bytes([len(fields)]) + b"".join(bytes(x) for x in fields)
+        start = 946_771_200
+        body = definition + bytes([0, 4])
+        body += define(1, 18, [(253, 4, 0x86), (2, 4, 0x86), (5, 1, 0x00), (7, 4, 0x86), (8, 4, 0x86)])
+        body += bytes([1]) + struct.pack("<IIBII", start + 600, start, 1, 600_000, 598_000)
+        with self.assertRaisesRegex(ValueError, "lacks coherent"):
+            validate_activity_fit(fit(body))
+        body += define(2, 34, [(253, 4, 0x86), (1, 2, 0x84)])
+        validate_activity_fit(fit(body + bytes([2]) + struct.pack("<IH", start + 600, 1)))
+        with self.assertRaisesRegex(ValueError, "lacks coherent"):
+            validate_activity_fit(fit(body + bytes([2]) + struct.pack("<IH", start + 600, 2)))

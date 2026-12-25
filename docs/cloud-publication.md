@@ -61,10 +61,15 @@ activity/wellness staging and identity checks, create a private (0600)
 configuration path, enrolled folder ID and proof digest locally. The schema is:
 
 ```json
-{"config_path":"/absolute/private/path/rclone.conf","folder_id":"APPROVED_FOLDER_ID","marker_sha256":"APPROVED_MARKER_SHA256"}
+{"config_path":"/absolute/private/path/rclone.conf","folder_id":"APPROVED_FOLDER_ID","marker_sha256":"APPROVED_MARKER_SHA256","account_sha256":"ENROLLED_GARMIN_PROFILE_SHA256","state_root":"/home/garmin-wireless/.local/state/garmin-wireless"}
 ```
 
-These are placeholders, not working credentials. Run as the pilot account:
+These are placeholders, not working credentials. Read the locally enrolled
+`profile_sha256` from the private `tokens/account-binding.json` into the
+private publication configuration without logging it. Use the actual installed
+pilot state root. The CLI requires a verified stage inventory from a successfully
+finalized session for that exact enrolled account; a config alone is not
+publication authorization. Run as the pilot account:
 
 ```bash
 cd "$HOME/.local/lib/garmin-wireless"

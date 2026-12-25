@@ -16,7 +16,7 @@ import sys
 
 NAME = "garmin-wireless"
 UNITS = (NAME + ".service", NAME + ".timer")
-SOURCES = ("cloud_acquisition.py", "cloud_auth.py", "cloud_bootstrap.py",
+SOURCES = ("cloud_acquisition.py", "cloud_auth.py", "cloud_bootstrap.py", "cloud_pilot_install.py",
            "cloud_parity.py", "cloud_semantic_parity.py", "cloud_seven_day.py",
            "cloud_publish.py", "cloud_runner.py",
            "cloud_wellness.py", "requirements-cloud.txt")
@@ -221,6 +221,31 @@ def local_identity(runner_unit, native_user, confirmation, *, shared_onevm=False
     if Path(os.environ.get("HOME", "")) != home:
         raise Refused("Login HOME does not match the pilot account home.")
     return pilot.pw_uid, home
+
+
+def runtime_admission():
+    """Recheck installed, root-attested one-VM boundary before every live operation."""
+    if (platform.system() != "Linux" or platform.machine() != "x86_64"
+            or platform.node().split(".")[0].upper() != "GORF"
+            or sys.version_info[:2] != (3, 12) or os.getuid() != os.geteuid()
+            or any(key in os.environ for key in ("CI", "GITHUB_ACTIONS", "RUNNER_NAME"))):
+        raise Refused("Live wireless runtime requires the isolated GORF pilot account.")
+    try:
+        pilot = pwd.getpwuid(os.getuid())
+        native = pwd.getpwnam("dbarker")
+        groups = {grp.getgrgid(g).gr_name for g in os.getgrouplist(pilot.pw_name, pilot.pw_gid)}
+    except (KeyError, ValueError, OSError) as exc:
+        raise Refused("Pilot runtime identity unavailable.") from exc
+    if 0 in (pilot.pw_uid, native.pw_uid) or pilot.pw_uid == native.pw_uid or PRIVILEGED_GROUPS.intersection(groups):
+        raise Refused("Live runtime must use a distinct unprivileged pilot account.")
+    home = checked_path(Path(pilot.pw_dir), uid=pilot.pw_uid, private=True)
+    if Path(os.environ.get("HOME", "")) != home:
+        raise Refused("Pilot runtime home differs from account home.")
+    runtime = checked_path(home / ".local/lib" / NAME, uid=pilot.pw_uid, private=True)
+    if Path(__file__).resolve().parent != runtime:
+        raise Refused("Live operation must use the installed reviewed runtime, not a checkout.")
+    revision = read_file(runtime / "revision", pilot.pw_uid).decode("ascii").strip()
+    onevm_identity(revision, pilot.pw_uid, native.pw_uid)
 
 
 def expected_files(repo, revision, uid):

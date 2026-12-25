@@ -3,6 +3,7 @@ import argparse
 from contextlib import contextmanager, ExitStack
 import datetime as dt
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ DEFAULT_ROOT = Path.home() / ".local/state/garmin-wireless"
 # These durable markers deliberately do not advance last_success. On a
 # restart they mean the prior process did not commit successful completion.
 INTERRUPTED_STATUSES = ("in_progress", "awaiting_finalization")
+STAGE_ADMISSION = "stage-admission.json"
 
 
 def private_dir(path, *, create=False):
@@ -53,14 +55,14 @@ def read_private_json(path, default=None):
         return json.load(f)
 
 
-def save_state(root, data):
+def save_state(root, data, *, filename="runner-state.json"):
     fd, name = tempfile.mkstemp(dir=root, prefix=".state-")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, sort_keys=True, allow_nan=False)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(name, root / "runner-state.json")
+        os.replace(name, root / filename)
         fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(fd)
@@ -83,6 +85,92 @@ def runner_lock(root):
         yield
     finally:
         os.close(fd)
+
+
+def stage_inventory(root):
+    """Commit exact content-addressed files, excluding local checkpoints/locks."""
+    from cloud_publish import _inventory
+    paths = [root / name for name in ("activities", "wellness")]
+    inventory = _inventory(*(path if os.path.lexists(path) else None for path in paths), None)
+    encoded = json.dumps(sorted((name, digest, size) for name, (_, digest, size, _) in inventory.items()),
+                         separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def stage_binding(root):
+    from cloud_auth import _binding, private_store
+    return _binding(private_store(root / "tokens"))
+
+
+def admit_stage(root, account, *, allow_empty=False):
+    current = read_private_json(root / STAGE_ADMISSION, {})
+    if not current and allow_empty:
+        for name in ("activities", "wellness"):
+            path = root / name
+            if os.path.lexists(path) and any(private_dir(path).iterdir()):
+                raise PermissionError("unadmitted prior stage; quarantine required")
+        return
+    expected = {"schema": 1, "account_sha256": account, "state": "verified",
+                "inventory_sha256": stage_inventory(root)}
+    if current != expected:
+        raise PermissionError("unverified or changed stage; quarantine required")
+
+
+def begin_stage(root, account):
+    admit_stage(root, account, allow_empty=True)
+    # Persist before opening/submitting any provider acquisition. A crash or
+    # failed final account check leaves the entire stage quarantined logically.
+    save_state(root, {"schema": 1, "account_sha256": account, "state": "pending"},
+               filename=STAGE_ADMISSION)
+
+
+def finish_stage(root, account):
+    pending = read_private_json(root / STAGE_ADMISSION)
+    if pending != {"schema": 1, "account_sha256": account, "state": "pending"}:
+        raise PermissionError("provider stage was not pending for the bound account")
+    if stage_binding(root) != account:
+        raise PermissionError("account binding changed during provider stage")
+    save_state(root, {"schema": 1, "account_sha256": account, "state": "verified",
+                      "inventory_sha256": stage_inventory(root)}, filename=STAGE_ADMISSION)
+
+
+def quarantine_stage(root):
+    """Operator recovery: preserve all staged data and old checkpoints, never publish it."""
+    root = private_dir(root)
+    with runner_lock(root):
+        account = stage_binding(root)
+        # If interrupted during recovery, the active stage remains blocked.
+        save_state(root, {"schema": 1, "account_sha256": account, "state": "pending"},
+                   filename=STAGE_ADMISSION)
+        holding = Path(tempfile.mkdtemp(prefix="quarantine-", dir=root))
+        for name in ("activities", "wellness", "runner-state.json"):
+            source = root / name
+            if os.path.lexists(source):
+                os.rename(source, holding / name)
+        # Do not reuse pending IDs, old success timestamps or staged artifacts.
+        for name in ("activities", "wellness"):
+            private_dir(root / name, create=True)
+        fd = os.open(holding, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        # Empty fresh stage is safe, but still not publishable until a new
+        # account-verified provider acquisition runs successfully.
+        os.rename(root / STAGE_ADMISSION, holding / STAGE_ADMISSION)
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def bound_publication(root, config):
+    account = stage_binding(root)
+    if (set(config) != {"config_path", "folder_id", "marker_sha256", "account_sha256", "state_root"}
+            or config["account_sha256"] != account or config["state_root"] != str(root)):
+        raise PermissionError("publication is not bound to this enrolled account and state root")
+    admit_stage(root, account)
 
 
 def due(state, stream, now):
@@ -264,6 +352,8 @@ def main(argv=None):
     enroll = commands.add_parser("enroll", help="local interactive Garmin account enrollment")
     enroll.add_argument("--reauthenticate", action="store_true")
     commands.add_parser("status", help="report aggregate local runner state (no data values)")
+    recover = commands.add_parser("quarantine-stage", help="preserve unverified stage and restart acquisition")
+    recover.add_argument("--confirm", required=True, choices=["PRESERVE_UNVERIFIED_STAGE"])
     cycle = commands.add_parser("cycle", help="run due stages; local staging unless publication explicitly set")
     cycle.add_argument("--days", type=int, default=2)
     cycle.add_argument("--timezone", help="IANA account calendar timezone; defaults to host timezone")
@@ -282,6 +372,11 @@ def main(argv=None):
         parser.error("--only publish requires --publish-config")
     os.umask(0o077)
     try:
+        if args.command != "status":
+            from cloud_pilot_install import runtime_admission
+            runtime_admission()
+            if args.root != DEFAULT_ROOT:
+                raise PermissionError("live operation requires the installed private state root")
         root = private_dir(args.root, create=args.command == "enroll")
         if args.command == "enroll":
             from cloud_auth import enroll_interactive
@@ -292,16 +387,31 @@ def main(argv=None):
         if args.command == "status":
             print(json.dumps(read_private_json(root / "runner-state.json", {}), sort_keys=True))
             return 0
+        if args.command == "quarantine-stage":
+            if not sys.stdin.isatty() or not sys.stderr.isatty():
+                raise PermissionError("private local terminal required")
+            quarantine_stage(root)
+            print("Unverified stage preserved; a new account-verified acquisition is required.")
+            return 0
         from cloud_auth import authenticated_client
         # Authenticate lazily only when a provider stage is actually due.
         # Keep the authenticated client locked throughout the cycle.
         timezone = ZoneInfo(args.timezone) if args.timezone else None
         with ExitStack() as stack:
             provider = None
+            session_account = None
             def dispatch(name):
-                nonlocal provider
+                nonlocal provider, session_account
                 if provider is None:
+                    account = stage_binding(root)
+                    # Refuse stale/uncommitted artifacts before opening a new
+                    # session: later successful auth must not bless them.
+                    admit_stage(root, account, allow_empty=True)
                     client = stack.enter_context(authenticated_client(root / "tokens"))
+                    if stage_binding(root) != account:
+                        raise PermissionError("account binding changed before acquisition")
+                    begin_stage(root, account)
+                    session_account = account
                     provider = provider_operations(client, root, args.days, timezone)
                 return provider[name]()
             operations = {name: (lambda n=name: dispatch(n))
@@ -313,14 +423,16 @@ def main(argv=None):
                 target = PublishConfig(Path(config["config_path"]), config["folder_id"], config["marker_sha256"])
                 from cloud_acquisition import validate_activity_fit
                 def publish_stage():
+                    bound_publication(root, config)
                     result = publish(target, root / "activities", root / "wellness",
                                      validate_fit=validate_activity_fit)
                     return result, not result.get("pending", 0)
                 operations["publish"] = publish_stage
             def finish_provider():
                 stack.close()
-                if provider is None:
+                if provider is None or session_account is None:
                     raise RuntimeError("provider session not established")
+                finish_stage(root, session_account)
             state, ok = execute_cycle(root, operations, selected=[args.only] if args.only else None,
                                       finish_provider=finish_provider)
         print(json.dumps(state, sort_keys=True))
