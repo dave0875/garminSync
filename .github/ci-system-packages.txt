@@ -1,0 +1,10 @@
+# Native and graphical CI toolchain; cache in the Garmin constituent image.
+# The optional wireless test venv remains isolated from native USB requirements.
+rclone
+ripgrep
+python3-gi
+gir1.2-gtk-3.0
+xvfb
+xauth
+librsvg2-common
+shellcheck

@@ -1,0 +1,15 @@
+# Optional cloud venv only: Linux x86_64 CPython 3.12, verified wheels.
+# Install: python -m pip install --require-hashes --only-binary=:all: -r requirements-cloud.txt
+# Do not add to native USB requirements or deploy unapproved.
+certifi==2026.11.20 --hash=sha256:7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f
+cffi==2.1.1 --hash=sha256:c1453022f490d2459a11819d83ad1d586e9ff65a12ac3e705ffebd46d3685dcf
+charset-normalizer==3.5.3 --hash=sha256:e5e4785d8a0adeadfbdf75f4efc357911842674651cbafd7e97f69b11ec3cbc6
+curl_cffi==0.17.1 --hash=sha256:1772943383feef3e9d3234c0f7955a7a03de8ccf4b9d765a61d03fa3918bd232
+garminconnect==0.3.22 --hash=sha256:27139088246cf332cd231ebc59325c494ae013feb4af50954140a0491e76c956
+idna==3.22 --hash=sha256:31a31af1332d71003834bba75d6ace36b5c68932a27e803d745d3fb0e78988e4
+pycparser==3.12 --hash=sha256:a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e
+requests==2.34.2 --hash=sha256:2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0
+ua-generator==2.1.11 --hash=sha256:773d6821b5b16624e080bb43a0256bb989aa4edfbd7456d9f8ce7d1be76143ff
+urllib3==2.8.1 --hash=sha256:12e17a1ecf5a4b92c85b50e43c624b039033bf0ffadb98f77cd8e53fa57b0435
+
+garmin-fit-sdk==21.223.0 --hash=sha256:b954fe9fd535aeed13097e0a6e1a719caadd8d897fd4b175e4f84b45869f9c71

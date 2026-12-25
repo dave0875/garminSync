@@ -1,0 +1,120 @@
+name: Validate and deploy
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review, closed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ github.event.action }}
+  cancel-in-progress: ${{ github.event.action != 'closed' }}
+
+jobs:
+  qualification:
+    name: PR Qualification
+    if: ${{ github.event.action != 'closed' || github.event.pull_request.merged }}
+    runs-on: [self-hosted, Linux, X64, garmin-sync-ci-onevm]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.action == 'closed' && github.event.pull_request.merged && github.event.pull_request.merge_commit_sha || github.sha }}
+      - name: Verify exact qualification checkout
+        env:
+          EXPECTED_SHA: ${{ github.event.action == 'closed' && github.event.pull_request.merged && github.event.pull_request.merge_commit_sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test -n "$EXPECTED_SHA"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Install test dependencies
+        run: |
+          set -euo pipefail
+          # The GORF runner has no-new-privileges; CI must never require sudo.
+          # Missing host packages are a provisioning failure, not grounds to weaken isolation.
+          for executable in rclone rg xvfb-run shellcheck; do
+            if ! command -v "$executable" >/dev/null 2>&1; then
+              echo "GORF provisioning missing required tool: $executable" >&2
+              exit 1
+            fi
+          done
+          /usr/bin/python3 -c "import gi; gi.require_version('Gio','2.0'); from gi.repository import Gio"
+          python -m pip install -r requirements.txt
+      - name: Static checks
+        run: |
+          set -euo pipefail
+          python -m py_compile garmin_sync.py garmin_fit_inspect.py tests/test_sync.py
+          bash -n bin/garmin-syncctl bin/garmin_autodev_sync.sh scripts/deploy-gorf.sh scripts/install-macos-launchagent.sh
+          shellcheck bin/garmin-syncctl bin/garmin_autodev_sync.sh scripts/deploy-gorf.sh scripts/install-macos-launchagent.sh
+          command -v rg >/dev/null
+          if rg -in 'garth|garminconnect|garmin_cloud_sync|garmin-browser-auth|connectapi[.]garmin|sso[.]garmin|CloudMetrics|[.]garth' garmin_sync.py garmin_fit_inspect.py bin systemd scripts; then
+            echo "Forbidden cloud-client reference detected" >&2
+            exit 1
+          fi
+          if rg -in '(^|[[:space:]])(from|import)[[:space:]]+cloud_|cloud_runner[.]py' garmin_sync.py garmin_fit_inspect.py garmin_sync_ui.py bin systemd scripts; then
+            echo "Optional cloud code must not enter native execution paths" >&2
+            exit 1
+          fi
+          /usr/bin/python3 -c "import gi; gi.require_version('Gio','2.0'); from gi.repository import Gio"
+      - name: Synthetic graphical companion render
+        run: xvfb-run -a /usr/bin/python3 garmin_sync_ui.py --smoke-test
+      - name: Regression tests
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          python -m unittest discover -s tests -p 'test_sync.py' -v
+          python -m unittest discover -s tests -p 'test_ui.py' -v
+      - name: Qualify pinned optional wireless client and synthetic fixtures
+        run: |
+          set -euo pipefail
+          umask 077
+          # Synthetic-only; do not inherit personal HOME, token or rclone settings.
+          # No sudo, real login, health artifacts, or deployment in this step.
+          scratch="$(mktemp -d /tmp/garmin-cloud-ci.XXXXXXXX)"
+          trap 'rm -rf -- "$scratch"' EXIT
+          mkdir "$scratch/home" "$scratch/tmp"
+          clean() {
+            env -i PATH="$PATH" LD_LIBRARY_PATH="$pythonLocation/lib" HOME="$scratch/home" TMPDIR="$scratch/tmp" LC_ALL=C.UTF-8 PYTHONPATH="$GITHUB_WORKSPACE" "$@"
+          }
+          # setup-python’s dynamically linked runtime needs its own lib directory.
+          test -f "$pythonLocation/lib/libpython3.12.so.1.0"
+          clean python -m venv "$scratch/venv"
+          py="$scratch/venv/bin/python"
+          clean "$py" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r requirements-cloud.txt
+          clean "$py" -m pip check
+          clean "$py" -c 'from garminconnect import Garmin, GarminConnectAuthenticationError, GarminConnectConnectionError, GarminConnectTooManyRequestsError, GarminConnectNotFoundError, GarminConnectConsentRequiredError; import garmin_fit_sdk; g=Garmin(retry_attempts=0,verify_login=True); assert g.ActivityDownloadFormat.ORIGINAL'
+          test -x /usr/bin/rclone
+          clean "$py" cloud_runner.py --help
+          clean "$py" -m unittest discover -s tests -p 'test_cloud*.py' -v
+
+  deploy:
+    needs: qualification
+    # Native release remains disabled until the shared controller profile and private release boundary are qualified.
+    if: ${{ false }}
+    runs-on: [self-hosted, Linux, X64, gorf, garmin-sync]
+    timeout-minutes: 15
+    concurrency:
+      group: garmin-sync-gorf-deployment
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Require GORF self-hosted runner
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          test "$RUNNER_ENVIRONMENT" = self-hosted
+          test "$RUNNER_NAME" = garmin-sync-gorf
+          test "$(hostname -s | tr '[:lower:]' '[:upper:]')" = GORF
+      - name: Deploy tested native-only implementation
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: scripts/deploy-gorf.sh

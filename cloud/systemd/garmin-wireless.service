@@ -1,0 +1,12 @@
+[Unit]
+Description=Optional Garmin wireless staging
+After=network-online.target
+
+[Service]
+Type=oneshot
+UMask=0077
+NoNewPrivileges=true
+TimeoutStartSec=9min
+ExecStart=%h/.local/lib/garmin-wireless/venv/bin/python %h/.local/lib/garmin-wireless/cloud_runner.py cycle
+# This candidate unit is staging-only. Publication requires explicit local
+# administrator configuration and is never enabled by the native deployer.
