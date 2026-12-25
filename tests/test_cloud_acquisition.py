@@ -236,3 +236,43 @@ class CloudTests(unittest.TestCase):
         validate_activity_fit(fit(body + bytes([2]) + struct.pack("<IH", start + 600, 1)))
         with self.assertRaisesRegex(ValueError, "lacks coherent"):
             validate_activity_fit(fit(body + bytes([2]) + struct.pack("<IH", start + 600, 2)))
+
+class IsolatedOriginalTests(unittest.TestCase):
+    def test_export_rejections_dont_starve_later_valid_originals(self):
+        class Missing(Exception):
+            pass
+        def download(aid):
+            if aid == 2:
+                return archive(("invalid.fit", b"not fit"))
+            if aid == 3:
+                raise Missing()
+            return payload()
+        with tempfile.TemporaryDirectory() as d:
+            result = acquire(Client((1,2,3,4)), d, download,
+                isolate_content_errors=True, unavailable_errors=(Missing,))
+            self.assertEqual(result["written"], 2)
+            self.assertEqual(result["rejected"], 2)
+            self.assertEqual(result["rejected_invalid_original"], 1)
+            self.assertEqual(result["rejected_missing_original"], 1)
+            self.assertEqual(result["attempted"], 4)
+            self.assertEqual(len(list(Path(d).glob("*.fit"))), 2)
+
+    def test_html_response_and_provider_failure_remain_fatal(self):
+        for bad in (b"<html>sign in</html>", RuntimeError("provider error")):
+            seen = []
+            def download(aid):
+                seen.append(aid)
+                if aid == 2:
+                    if isinstance(bad, Exception):
+                        raise bad
+                    return bad
+                return payload()
+            with tempfile.TemporaryDirectory() as d:
+                with self.assertRaises((zipfile.BadZipFile, RuntimeError)):
+                    acquire(Client((1,2,3)), d, download, isolate_content_errors=True)
+                self.assertEqual(seen,[1,2])
+
+    def test_plain_original_fit_admitted_only_after_crc_validation(self):
+        with tempfile.TemporaryDirectory() as d:
+            result = acquire(Client((1,)), d, lambda aid: fit(), isolate_content_errors=True)
+            self.assertEqual(result["written"],1)

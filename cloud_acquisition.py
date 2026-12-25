@@ -269,8 +269,38 @@ def _publish(root, aid, data):
     return written
 
 
+class ActivityRejected(ValueError):
+    """An individual original is unavailable or structurally invalid, not a provider fault."""
+
+
+def _activity_bytes(download, aid, validate, *, isolate, unavailable_errors):
+    try:
+        raw = download(aid)
+    except unavailable_errors:
+        if isolate:
+            raise ActivityRejected("missing_original") from None
+        raise
+    # The original endpoint may directly return a FIT or a ZIP. A non-ZIP,
+    # non-FIT reply may be an authentication/error document; treat as fatal.
+    try:
+        if isolate and isinstance(raw, bytes) and raw[8:12] == b".FIT":
+            _check_fit(raw)
+            data = raw
+        else:
+            data = original_fit(raw)
+        if validate is not None:
+            validate(data)
+    except (ValueError, zipfile.BadZipFile):
+        if isolate and isinstance(raw, bytes) and (
+                raw.startswith(b"PK\x03\x04") or raw.startswith(b"PK\x05\x06") or raw[8:12] == b".FIT"):
+            raise ActivityRejected("invalid_original") from None
+        raise
+    return data
+
+
 def acquire(client, destination, download, *, page_size=20, max_pages=5,
-            max_downloads=100, refresh_existing=True, validate=None):
+            max_downloads=100, refresh_existing=True, validate=None,
+            isolate_content_errors=False, unavailable_errors=()):
     """Fetch bounded original-export archives into immutable local staging.
 
     Frequent polls may set refresh_existing=False to skip verified known IDs;
@@ -284,13 +314,15 @@ def acquire(client, destination, download, *, page_size=20, max_pages=5,
             or type(max_downloads) is not int or not 1 <= max_downloads <= 1000
             or type(refresh_existing) is not bool):
         raise ValueError("invalid acquisition bounds")
-    written = downloaded = skipped = 0
+    written = downloaded = skipped = rejected = attempted = 0
+    reasons = {"missing_original": 0, "invalid_original": 0}
     seen = set()
 
     def result(*, page_limit=False, download_limit=False):
         return {"written": written, "downloaded": downloaded, "skipped": skipped,
                 "page_limit_reached": page_limit,
-                "download_limit_reached": download_limit}
+                "download_limit_reached": download_limit, "rejected": rejected, "attempted": attempted,
+                **{f"rejected_{k}": v for k, v in reasons.items()}}
 
     with _private_root(destination) as root, _staging_lock(root):
         by_id = _index_artifacts(root)
@@ -310,12 +342,19 @@ def acquire(client, destination, download, *, page_size=20, max_pages=5,
                         _verify_artifact(root, name, validate)
                     skipped += 1
                     continue
-                if downloaded >= max_downloads:
+                if attempted >= max_downloads:
                     return result(download_limit=True)
-                data = original_fit(download(aid))
+                attempted += 1
+                try:
+                    data = _activity_bytes(download, aid, validate, isolate=isolate_content_errors,
+                                           unavailable_errors=unavailable_errors)
+                except ActivityRejected as exc:
+                    if not isolate_content_errors or str(exc) not in reasons:
+                        raise
+                    rejected += 1
+                    reasons[str(exc)] += 1
+                    continue
                 downloaded += 1
-                if validate is not None:
-                    validate(data)
                 if _publish(root, aid, data):
                     written += 1
             if len(activities) < page_size:
@@ -411,7 +450,8 @@ def _reconcile_snapshot(client, page_size, max_pages):
 
 
 def reconcile(client, destination, download, *, page_size=20, max_pages=5,
-              max_downloads=5, max_seconds=120, validate=None):
+              max_downloads=5, max_seconds=120, validate=None,
+              isolate_content_errors=False, unavailable_errors=()):
     """Refresh a frozen, bounded activity-ID snapshot in restartable batches.
 
     This is not a remote snapshot transaction or full-history guarantee. A
@@ -427,7 +467,8 @@ def reconcile(client, destination, download, *, page_size=20, max_pages=5,
             or type(max_seconds) is not int or not 1 <= max_seconds <= 600):
         raise ValueError("invalid reconciliation bounds")
     deadline = time.monotonic() + max_seconds
-    written = downloaded = 0
+    written = downloaded = rejected = attempted = 0
+    reasons = {"missing_original": 0, "invalid_original": 0}
     with _private_root(destination) as root, _staging_lock(root):
         _index_artifacts(root)  # recover any abandoned private part names
         state = _load_reconcile(root, page_size, max_pages)
@@ -436,13 +477,25 @@ def reconcile(client, destination, download, *, page_size=20, max_pages=5,
             _save_reconcile(root, state)
         # Make at least one ID of progress even when listing or startup used
         # the soft budget, then return bounded pending rather than restarting.
-        while state["remaining"] and downloaded < max_downloads:
-            if downloaded and time.monotonic() >= deadline:
+        budget = min(max_downloads, len(state["remaining"]))
+        while state["remaining"] and attempted < budget:
+            if attempted and time.monotonic() >= deadline:
                 break
             aid = state["remaining"][0]
-            data = original_fit(download(aid))
-            if validate is not None:
-                validate(data)
+            attempted += 1
+            try:
+                data = _activity_bytes(download, aid, validate, isolate=isolate_content_errors,
+                                       unavailable_errors=unavailable_errors)
+            except ActivityRejected as exc:
+                if not isolate_content_errors or str(exc) not in reasons:
+                    raise
+                reasons[str(exc)] += 1
+                # Retain the unresolved ID durably, but don't let it starve
+                # other IDs in this frozen snapshot or count it as complete.
+                rejected += 1
+                state["remaining"].append(state["remaining"].pop(0))
+                _save_reconcile(root, state)
+                continue
             if _publish(root, aid, data):
                 written += 1
             downloaded += 1
@@ -460,5 +513,6 @@ def reconcile(client, destination, download, *, page_size=20, max_pages=5,
             os.unlink(_RECONCILE_STATE, dir_fd=root)
             os.fsync(root)
         return {"written": written, "downloaded": downloaded, "skipped": 0,
-                "pending": pending, "page_limit_reached": state["page_limit_reached"],
+                "rejected": rejected, "attempted": attempted, "pending": pending,
+                **{f"rejected_{k}": v for k, v in reasons.items()}, "page_limit_reached": state["page_limit_reached"],
                 "download_limit_reached": bool(pending)}

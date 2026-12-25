@@ -342,3 +342,32 @@ class RunnerTests(unittest.TestCase):
                     directory.assert_not_called()
                     private_read.assert_not_called()
                     self.assertIn("refusing CI execution", stderr.getvalue())
+
+class IsolatedActivityTests(unittest.TestCase):
+    def test_partial_activity_allows_wellness_and_verified_publish_but_not_freshness(self):
+        from cloud_runner import execute_cycle
+        with tempfile.TemporaryDirectory() as d:
+            calls=[]
+            state, ok=execute_cycle(Path(d), {
+                "activities":lambda: ({"written":3,"rejected":1},False),
+                "wellness":lambda: (calls.append("wellness") or {"completed":2},True),
+                "publish":lambda: (calls.append("publish") or {"pending":0},True),
+            },now=1000,finish_provider=lambda:calls.append("finalized"))
+            self.assertFalse(ok)
+            self.assertEqual(calls,["wellness","finalized","publish"])
+            self.assertEqual(state["activities"]["status"],"partial")
+            self.assertIsNone(state["activities"]["last_success"])
+            self.assertEqual(state["wellness"]["last_success"],1000)
+            self.assertEqual(state["publish"]["last_success"],1000)
+    def test_partial_activity_failed_account_finalization_blocks_publish(self):
+        from cloud_runner import execute_cycle
+        with tempfile.TemporaryDirectory() as d:
+            def fail():
+                raise PermissionError("account finalization failed")
+            state,ok=execute_cycle(Path(d),{
+                "activities":lambda: ({"written":3,"rejected":1},False),
+                "publish":lambda:self.fail("must not publish unverified stage"),
+            },now=1000,finish_provider=fail)
+            self.assertFalse(ok)
+            self.assertEqual(state["activities"]["status"],"incomplete")
+            self.assertEqual(state["auth_session"]["status"],"incomplete")

@@ -177,15 +177,21 @@ def due(state, stream, now):
     return now >= state.get(stream, {}).get("next_due", 0)
 
 
+def activity_partial(stream, result):
+    return (stream == "activities" and bool(result.get("rejected", 0))
+            and not result.get("error", 0))
+
+
 def record(state, stream, now, result, *, good):
     previous = state.get(stream, {})
-    progressing = stream in ("publish", "reconcile") and bool(result.get("pending", 0)) and not result.get("error", 0)
+    partial = activity_partial(stream, result) and not good
+    progressing = partial or (stream in ("publish", "reconcile") and bool(result.get("pending", 0)) and not result.get("error", 0))
     failures = 0 if good or progressing else min(previous.get("failures", 0) + 1, 8)
     delay = (INTERVALS.get(stream, AUTH_INTERVAL) if good else 600 if progressing
              else min(21600, 600 * (2 ** failures)))
     state[stream] = {
         "last_attempt": now, "last_success": now if good else previous.get("last_success"),
-        "status": ("bounded_window_completed" if result.get("page_limit_reached") else "completed") if good else "pending" if progressing else "incomplete", "counts": result,
+        "status": ("bounded_window_completed" if result.get("page_limit_reached") else "completed") if good else "partial" if partial else "pending" if progressing else "incomplete", "counts": result,
         "failures": failures, "next_due": now + delay,
     }
 
@@ -241,8 +247,8 @@ def execute_cycle(root, operations, *, selected=None, now=None, finish_provider=
                     record(state, "auth_session", now, {"error": 1}, good=False)
                     failed = True
                 else:
-                    for name, counts in awaiting_finalization.items():
-                        record(state, name, now, counts, good=True)
+                    for name, (counts, good) in awaiting_finalization.items():
+                        record(state, name, now, counts, good=good)
                     record(state, "auth_session", now, {}, good=True)
                 # Commit provider successes and auth finalization together,
                 # atomically. A killed process leaves durable pending markers.
@@ -273,8 +279,9 @@ def execute_cycle(root, operations, *, selected=None, now=None, finish_provider=
             except Exception:
                 # Never persist or print upstream error text: could include tokens/PII.
                 counts, good = {"error": 1}, False
-            if good and name != "publish" and finish_provider is not None:
-                awaiting_finalization[name] = counts
+            partial = activity_partial(name, counts) and not good
+            if (good or partial) and name != "publish" and finish_provider is not None:
+                awaiting_finalization[name] = (counts, good)
                 mark_attempt(state, name, now, status="awaiting_finalization", counts=counts)
             else:
                 record(state, name, now, counts, good=good)
@@ -286,7 +293,7 @@ def execute_cycle(root, operations, *, selected=None, now=None, finish_provider=
                 # reports incomplete reconciliation. All hard errors block writes.
                 reconcile_pending = (name == "reconcile" and bool(counts.get("pending", 0))
                                      and not counts.get("error", 0))
-                if not reconcile_pending:
+                if not reconcile_pending and not partial:
                     failed = True
                 # Fail closed on errors before further requests (especially throttling).
                 if counts.get("error", 0):
@@ -294,7 +301,7 @@ def execute_cycle(root, operations, *, selected=None, now=None, finish_provider=
         finalize_provider()
         considered = selected | {"auth_session"}
         return state, not failed and not any(
-            state.get(name, {}).get("status") in ("incomplete", "pending", *INTERRUPTED_STATUSES)
+            state.get(name, {}).get("status") in ("incomplete", "partial", "pending", *INTERRUPTED_STATUSES)
             for name in considered)
 
 
@@ -316,14 +323,16 @@ def provider_operations(client, root, days, timezone=None):
     def fetch_activities():
         # Normal polling checks the intended recent window and verifies staged IDs.
         result = acquire(client, activities, download, page_size=20, max_pages=1,
-                         max_downloads=20, refresh_existing=False, validate=validate_activity_fit)
-        return result, not result.get("download_limit_reached", False)
+                         max_downloads=20, refresh_existing=False, validate=validate_activity_fit,
+                         isolate_content_errors=True, unavailable_errors=(GarminConnectNotFoundError,))
+        return result, not result.get("download_limit_reached", False) and not result.get("rejected", 0)
 
     def reconcile_activities():
         # Freeze up to 100 observed IDs; refresh at most five per activation.
         # A pending checkpoint is not successful reconciliation or freshness.
         result = reconcile(client, activities, download, page_size=20, max_pages=5,
-                           max_downloads=5, max_seconds=120, validate=validate_activity_fit)
+                           max_downloads=5, max_seconds=120, validate=validate_activity_fit,
+                           isolate_content_errors=True, unavailable_errors=(GarminConnectNotFoundError,))
         return result, not result.get("pending", 0)
 
     def fetch_wellness():

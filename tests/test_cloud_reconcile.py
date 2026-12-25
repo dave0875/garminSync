@@ -135,3 +135,21 @@ class ReconciliationTests(unittest.TestCase):
             result = reconcile(Client((1, 2, 3)), root, lambda _: payload(b"revised"), **args)
             self.assertEqual(result["written"], 2)
             self.assertEqual(len(list(root.glob("*.fit"))), 4)
+
+class IsolatedReconciliationTests(unittest.TestCase):
+    def test_rejected_id_retained_while_later_ids_progress(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            seen = []
+            from test_cloud_acquisition import archive
+            def download(aid):
+                seen.append(aid)
+                return archive(("bad.fit", b"x")) if aid == 2 else payload()
+            r = reconcile(Client((1,2,3)), root, download, isolate_content_errors=True)
+            self.assertEqual(seen, [1,2,3])
+            self.assertEqual(r["pending"], 1)
+            self.assertEqual(r["rejected"], 1)
+            self.assertEqual(json.loads((root/".cloud-reconcile.json").read_text())["remaining"],[2])
+            result = reconcile(Client(()), root, lambda aid: payload(), isolate_content_errors=True)
+            self.assertEqual(result["pending"],0)
+            self.assertEqual(len(list(root.glob("*.fit"))),3)
