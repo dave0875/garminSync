@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: ${{ github.event.action != 'closed' }}
 
 jobs:
-  test:
+  qualification:
     name: PR Qualification
     if: ${{ github.event.action != 'closed' || github.event.pull_request.merged }}
     runs-on: [self-hosted, Linux, X64, garmin-sync-ci-onevm]
@@ -95,7 +95,7 @@ jobs:
           clean "$py" -m unittest discover -s tests -p 'test_cloud*.py' -v
 
   deploy:
-    needs: test
+    needs: qualification
     # Native release remains disabled until the shared controller profile and private release boundary are qualified.
     if: ${{ false }}
     runs-on: [self-hosted, Linux, X64, gorf, garmin-sync]
