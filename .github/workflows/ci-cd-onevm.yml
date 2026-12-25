@@ -2,30 +2,34 @@ name: Validate and deploy
 
 on:
   pull_request:
-  push:
-    branches:
-      - main
-      - 'feat/**'
-      - 'fix/**'
-  workflow_dispatch:
-    inputs:
-      confirm:
-        description: Type DEPLOY_GORF to deploy the selected main revision
-        required: true
-        type: string
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review, closed]
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ github.event.action }}
+  cancel-in-progress: ${{ github.event.action != 'closed' }}
+
 jobs:
   test:
     name: PR Qualification
+    if: ${{ github.event.action != 'closed' || github.event.pull_request.merged }}
     runs-on: [self-hosted, Linux, X64, garmin-sync-ci-onevm]
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          ref: ${{ github.event.action == 'closed' && github.event.pull_request.merged && github.event.pull_request.merge_commit_sha || github.sha }}
+      - name: Verify exact qualification checkout
+        env:
+          EXPECTED_SHA: ${{ github.event.action == 'closed' && github.event.pull_request.merged && github.event.pull_request.merge_commit_sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test -n "$EXPECTED_SHA"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
