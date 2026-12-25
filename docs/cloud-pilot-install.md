@@ -6,44 +6,34 @@ is separate from `scripts/deploy-gorf.sh`. It never starts or enables a service,
 accesses existing USB/Drive backup, requests credentials, or uploads data. It does
 not change runner configuration, account permissions, sudoers or linger.
 
-## Blocking host isolation check
+## Blocking host isolation check (shared homeController)
 
-The existing GORF native deploy path requires `dbarker@GORF`. Evidence of the
-runner installation under `/home/dbarker/actions-runner-garmin-sync` suggests
-that CI and native operations may presently share the same UID; check the actual
-runner service locally. A private HOME alone does not isolate native backup data
-from a same-UID CI process. Three distinct non-root accounts are required:
+The shared controller runs CI inside one disposable KVM guest with a repository-scoped JIT registration. Garmin's former persistent host runner may share the native USB operator's UID. Do not create or load real Garmin or Drive tokens until the persistent host runner is stopped, disabled and no longer eligible in GitHub, the new `garmin-sync-ci-onevm` profile has actually passed native qualification and teardown, and the dedicated private pilot UID and operator UID are distinct non-root accounts. A runner label, offline test or existing active controller alone is not qualification.
 
-- Existing `garmin-sync-gorf` runner under a dedicated unprivileged UID.
-- Native USB backup operator UID (currently expected to be `dbarker`).
-- New dedicated pilot UID, with owner-only home on a trusted local filesystem.
+The root operator must independently audit account privileges, ACLs, sudoers, service-supplied groups, native/private data paths, the old user/system runner service and GitHub registration, the root-owned controller/units, the exact native PR run and job, admitted manifest-keyed image and verified guest teardown. The pilot account must have owner-only home and no privileged groups. Preserve the USB daemon and native archive. Do not copy credentials or health data into CI, GitHub or the receipt.
 
-From a trusted GORF admin terminal, inspect the actual existing runner service
-name (do not register another runner):
+After the exact candidate passes and the audit is complete, root installs `/etc/garmin-wireless-onevm.json` as a regular, root-owned, non-writable-by-others file (0644 is appropriate). Record only the following sanitized evidence; all values below are placeholders, not approval:
 
-```bash
-systemctl list-units --all 'actions.runner.*' --no-pager
-systemctl show ACTUAL_RUNNER_SERVICE --property=User,Group,SupplementaryGroups,NoNewPrivileges,MainPID,ActiveState
+```json
+{
+  "schema": "GORF_GARMIN_ONEVM_ISOLATION_V1",
+  "repository": "dave0875/garminSync",
+  "revision": "<exact-reviewed-40-hex-head>",
+  "pilot_uid": 1234,
+  "native_uid": 1235,
+  "run_id": 123456,
+  "job_id": 123457,
+  "checkout_sha": "<exact-qualified-40-hex-checkout>",
+  "controller_path": "/usr/local/sbin/<actual-controller-executable>",
+  "controller_sha256": "<sha256-installed-controller>",
+  "service_sha256": "<sha256-loaded-home-controller-drain.service-fragment>",
+  "timer_sha256": "<sha256-loaded-home-controller-drain.timer-fragment>",
+  "legacy_runner_disabled": true,
+  "isolation_audited": true
+}
 ```
 
-Evaluate its actual UID/group membership, sudoers privileges, capabilities,
-ACLs, user-session access, mounted filesystems, native backup/credential
-permissions and any runner-specific group assignments. Ensure CI cannot read
-native or pilot data, token stores or rclone config, and cannot execute through
-an alternate privileged account. Do not send the service environment, private
-paths, credentials or underlying datasets to GitHub. Record only sanitized
-PASS/refusal and exact qualified SHA. The installer verifies host, local TTY,
-active system-level declared runner user/process, NoNewPrivileges, distinct
-UIDs, obvious privileged groups and safe pilot-home ownership/mode. It cannot
-prove every ACL or privilege boundary and requires an explicit operator
-attestation of the independent audit.
-
-If the runner UID and native UID coincide, **stop**. Changing the runner to a
-separate UID without engineering a least-privilege native release path would
-break the current native deployer's `dbarker` requirement. That is a separate
-reviewed architecture task, not authorization to alter the existing registration
-or USB backup. There is no same-account exception or temporary bypass. Do not
-create live pilot tokens before this gate passes.
+The installer verifies root ownership/no writable ancestors, strict receipt identity, actual loaded fragment bytes and controller bytes, an enabled active timer, no unit drop-ins and root service routing. The receipt is a root operator's attestation of actual CI/host evidence, not a claim that the pilot can independently authenticate historical Actions logs or prove all isolation from its unprivileged account. Refuse a stale receipt after any controller, unit, candidate revision or account change; independently re-audit before replacing it. The previous `--runner-unit` mode remains available only for separately established distinct, nonprivileged persistent-runner isolation; it cannot be used as a same-UID exception or shortcut.
 
 ## Installation after all preconditions pass
 
@@ -58,12 +48,11 @@ substitute them locally, and never put credentials or actual health data here.
 umask 077
 revision=EXACT_QUALIFIED_40_CHAR_SHA
 repo="$HOME/garmin-wireless-checkout"
-runner_unit=ACTUAL_RUNNER_SERVICE.service
 native_user=dbarker
 git clone https://github.com/dave0875/garminSync.git "$repo"
 git -C "$repo" checkout --detach "$revision"
 python3.12 "$repo/cloud_pilot_install.py" install \
-  --repo "$repo" --revision "$revision" --runner-unit "$runner_unit" \
+  --repo "$repo" --revision "$revision" --shared-onevm \
   --native-user "$native_user" \
   --confirm-isolation GORF_PRIVATE_PILOT_ISOLATION_VERIFIED
 ```
@@ -101,7 +90,7 @@ production acceptance. Native USB backup is retained throughout.
 ## Stop / rollback
 
 Replace `install` with `rollback` using the same exact reviewed checkout and
-host-isolation parameters. It checks unit identity, stops the timer and service,
+shared-onevm isolation parameters. It checks unit identity, stops the timer and service,
 disables persistent/runtime timer enablement and verifies they're inactive. It
 leaves code, venv, credentials, staged health files, uploaded objects and native
 backup untouched. If isolation was lost, the reviewed checkout is unavailable,

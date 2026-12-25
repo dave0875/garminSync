@@ -3,6 +3,7 @@ import argparse
 import contextlib
 import fcntl
 import grp
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,9 @@ SOURCES = ("cloud_acquisition.py", "cloud_auth.py", "cloud_bootstrap.py",
 UNIT_SOURCES = tuple("cloud/systemd/" + name for name in UNITS)
 CONFIRM = "GORF_PRIVATE_PILOT_ISOLATION_VERIFIED"
 PRIVILEGED_GROUPS = {"root", "sudo", "wheel", "admin", "docker", "lxd", "incus", "libvirt", "disk"}
+ONEVM_RECEIPT = Path("/etc/garmin-wireless-onevm.json")
+ONEVM_SERVICE = "home-controller-drain.service"
+ONEVM_TIMER = "home-controller-drain.timer"
 
 
 class Refused(RuntimeError):
@@ -92,7 +96,83 @@ def assert_distinct_accounts(pilot, runner, native, runner_groups):
         raise Refused("Runner has a potentially privileged group; resolve account isolation locally.")
 
 
-def local_identity(runner_unit, native_user, confirmation):
+def trusted_root_bytes(path, limit=1024 * 1024):
+    """Only accept bounded, immutable-to-nonroot files in trusted directories."""
+    path = Path(path)
+    if not path.is_absolute() or path.resolve() != path:
+        raise Refused("Unsafe root-owned isolation evidence path.")
+    try:
+        for parent in path.parents:
+            info = parent.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                raise Refused("Untrusted isolation evidence directory.")
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
+                    or info.st_mode & 0o022 or info.st_size > limit
+                    or not os.path.samestat(info, path.lstat())):
+                raise Refused("Untrusted root-owned isolation evidence file.")
+            data = stream.read(limit + 1)
+            if len(data) > limit:
+                raise Refused("Isolation evidence exceeds size bound.")
+            return data
+    except OSError as exc:
+        raise Refused("Required root-owned isolation evidence unavailable.") from exc
+
+
+def assert_onevm_receipt(receipt, revision, pilot_uid, native_uid):
+    expected = {"schema", "repository", "revision", "pilot_uid", "native_uid",
+                "run_id", "job_id", "checkout_sha", "controller_path", "controller_sha256",
+                "service_sha256", "timer_sha256", "legacy_runner_disabled", "isolation_audited"}
+    if (not isinstance(receipt, dict) or set(receipt) != expected
+            or receipt["schema"] != "GORF_GARMIN_ONEVM_ISOLATION_V1"
+            or receipt["repository"] != "dave0875/garminSync"
+            or not re.fullmatch(r"[0-9a-f]{40}", revision)
+            or receipt["revision"] != revision
+            or type(pilot_uid) is not int or type(native_uid) is not int
+            or min(pilot_uid, native_uid) <= 0 or pilot_uid == native_uid
+            or type(receipt["pilot_uid"]) is not int or receipt["pilot_uid"] != pilot_uid
+            or type(receipt["native_uid"]) is not int or receipt["native_uid"] != native_uid
+            or not all(type(receipt[key]) is int and receipt[key] > 0 for key in ("run_id", "job_id"))
+            or not isinstance(receipt["checkout_sha"], str)
+            or not re.fullmatch(r"[0-9a-f]{40}", receipt["checkout_sha"])
+            or not isinstance(receipt["controller_path"], str)
+            or not receipt["controller_path"].startswith("/usr/local/")
+            or not re.fullmatch(r"/usr/local/[A-Za-z0-9_./-]+", receipt["controller_path"])
+            or any(not isinstance(receipt[key], str) or not re.fullmatch(r"[0-9a-f]{64}", receipt[key])
+                   for key in ("controller_sha256", "service_sha256", "timer_sha256"))
+            or receipt["legacy_runner_disabled"] is not True or receipt["isolation_audited"] is not True):
+        raise Refused("Root isolation receipt does not attest this exact qualified pilot revision and accounts.")
+
+
+def onevm_identity(revision, pilot_uid, native_uid):
+    """The root operator must attest actual disposable-VM proof, not merely a runner label."""
+    try:
+        receipt = json.loads(trusted_root_bytes(ONEVM_RECEIPT, limit=8192))
+    except (ValueError, UnicodeError) as exc:
+        raise Refused("Root isolation receipt is malformed.") from exc
+    assert_onevm_receipt(receipt, revision, pilot_uid, native_uid)
+    for unit, key in ((ONEVM_SERVICE, "service_sha256"), (ONEVM_TIMER, "timer_sha256")):
+        info = properties(command(["systemctl", "show", unit,
+                                  "--property=LoadState,ActiveState,UnitFileState,FragmentPath,DropInPaths,User,ExecStart"]).stdout)
+        if (info.get("LoadState") != "loaded" or info.get("DropInPaths")
+                or not info.get("FragmentPath")):
+            raise Refused("Shared controller unit missing or modified; re-audit locally.")
+        if hashlib.sha256(trusted_root_bytes(Path(info["FragmentPath"]))).hexdigest() != receipt[key]:
+            raise Refused("Shared controller unit differs from root isolation receipt.")
+        if unit == ONEVM_TIMER:
+            if info.get("ActiveState") != "active" or info.get("UnitFileState") != "enabled":
+                raise Refused("Shared controller timer must be active and enabled.")
+        elif (info.get("User") not in ("", "root", "0")
+              or not re.search(r"(?:^|[\s=])" + re.escape(receipt["controller_path"]) + r"(?:$|[\s;])",
+                               info.get("ExecStart", ""))):
+            raise Refused("Shared controller service is not the attested root-owned controller.")
+    if hashlib.sha256(trusted_root_bytes(Path(receipt["controller_path"]))).hexdigest() != receipt["controller_sha256"]:
+        raise Refused("Shared controller bytes differ from root isolation receipt.")
+
+
+def local_identity(runner_unit, native_user, confirmation, *, shared_onevm=False, revision=""):
     if (platform.system() != "Linux" or platform.machine() != "x86_64"
             or platform.node().split(".")[0].upper() != "GORF"
             or sys.version_info[:2] != (3, 12)):
@@ -102,6 +182,20 @@ def local_identity(runner_unit, native_user, confirmation):
         raise Refused("Private local non-CI login terminal required; do not use sudo to run this command.")
     if confirmation != CONFIRM:
         raise Refused("Review and explicitly attest local account isolation first.")
+    try:
+        native = pwd.getpwnam(native_user)
+        pilot = pwd.getpwuid(os.getuid())
+        pilot_groups = {grp.getgrgid(g).gr_name for g in os.getgrouplist(pilot.pw_name, pilot.pw_gid)}
+    except (KeyError, ValueError, OSError) as exc:
+        raise Refused("Account identity could not be verified.") from exc
+    if 0 in (pilot.pw_uid, native.pw_uid) or pilot.pw_uid == native.pw_uid or PRIVILEGED_GROUPS.intersection(pilot_groups):
+        raise Refused("Pilot must be a distinct non-root account without privileged groups.")
+    if shared_onevm:
+        onevm_identity(revision, pilot.pw_uid, native.pw_uid)
+        home = checked_path(Path(pilot.pw_dir), uid=pilot.pw_uid, private=True)
+        if Path(os.environ.get("HOME", "")) != home:
+            raise Refused("Login HOME does not match the pilot account home.")
+        return pilot.pw_uid, home
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.@-]*\.service", runner_unit):
         raise Refused("Specify the locally verified system-level runner service name.")
     status = properties(command(["systemctl", "show", runner_unit,
@@ -305,13 +399,16 @@ def main(argv=None):
     parser.add_argument("operation", choices=("install", "check", "rollback"))
     parser.add_argument("--repo", required=True, type=Path, help="private exact-commit Git checkout")
     parser.add_argument("--revision", required=True)
-    parser.add_argument("--runner-unit", required=True, help="actual system-level CI runner service")
+    runner = parser.add_mutually_exclusive_group(required=True)
+    runner.add_argument("--runner-unit", help="actual system-level CI runner service (legacy)")
+    runner.add_argument("--shared-onevm", action="store_true", help="require exact root-owned homeController isolation receipt")
     parser.add_argument("--native-user", required=True, help="OS account owning native USB pipeline")
     parser.add_argument("--confirm-isolation", required=True)
     args = parser.parse_args(argv)
     os.umask(0o077)
     try:
-        uid, home = local_identity(args.runner_unit, args.native_user, args.confirm_isolation)
+        uid, home = local_identity(args.runner_unit, args.native_user, args.confirm_isolation,
+                                   shared_onevm=args.shared_onevm, revision=args.revision)
         files = expected_files(args.repo, args.revision, uid)
         if args.operation == "install":
             print(install(home, uid, files, args.revision))

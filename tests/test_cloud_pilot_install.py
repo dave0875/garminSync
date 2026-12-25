@@ -1,5 +1,7 @@
 """Pure/temp-fixture tests; never invoke systemd, pip, real Git or enrollment."""
 import os
+import hashlib
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -9,7 +11,8 @@ from types import SimpleNamespace
 from cloud_pilot_install import (
     Refused, SOURCES, UNIT_SOURCES, UNITS, assert_distinct_accounts, assert_unit,
     checked_path, check_source_files, expected_files, install, read_file,
-    write_new, rollback,
+    write_new, rollback, assert_onevm_receipt, onevm_identity, ONEVM_RECEIPT,
+    ONEVM_SERVICE, ONEVM_TIMER,
 )
 
 
@@ -31,6 +34,68 @@ class PilotInstallerTests(unittest.TestCase):
                 assert_distinct_accounts(*accounts, {"runner"})
         with self.assertRaises(Refused):
             assert_distinct_accounts(1000, 1001, 1002, {"runner", "docker"})
+
+    def onevm_fixture(self):
+        controller = "/usr/local/sbin/home-controller-drain"
+        service = Path("/etc/systemd/system") / ONEVM_SERVICE
+        timer = Path("/etc/systemd/system") / ONEVM_TIMER
+        files = {Path(controller): b"controller", service: b"service", timer: b"timer"}
+        digest = lambda path: hashlib.sha256(files[Path(path)]).hexdigest()
+        receipt = {"schema": "GORF_GARMIN_ONEVM_ISOLATION_V1", "repository": "dave0875/garminSync",
+                   "revision": REVISION, "pilot_uid": 1001, "native_uid": 1000,
+                   "run_id": 123, "job_id": 456, "checkout_sha": "b" * 40,
+                   "controller_path": controller, "controller_sha256": digest(controller),
+                   "service_sha256": digest(service), "timer_sha256": digest(timer),
+                   "legacy_runner_disabled": True, "isolation_audited": True}
+        statuses = {ONEVM_SERVICE: {"LoadState": "loaded", "FragmentPath": str(service),
+                                    "DropInPaths": "", "User": "", "ExecStart": "argv[]= /usr/bin/python3 " + controller + " --project all ;"},
+                    ONEVM_TIMER: {"LoadState": "loaded", "FragmentPath": str(timer),
+                                  "DropInPaths": "", "ActiveState": "active", "UnitFileState": "enabled"}}
+        return receipt, files, statuses
+
+    def test_onevm_receipt_requires_exact_qualified_revision_accounts_and_audit(self):
+        receipt, _, _ = self.onevm_fixture()
+        assert_onevm_receipt(receipt, REVISION, 1001, 1000)
+        for key, value in (("revision", "c" * 40), ("repository", "other/repo"),
+                           ("native_uid", 1001), ("pilot_uid", 0), ("run_id", True),
+                           ("job_id", 0), ("checkout_sha", "main"), ("legacy_runner_disabled", False),
+                           ("isolation_audited", False), ("controller_path", "/tmp/controller"),
+                           ("service_sha256", "bad")):
+            with self.subTest(key=key), self.assertRaises(Refused):
+                assert_onevm_receipt({**receipt, key: value}, REVISION, 1001, 1000)
+        with self.assertRaises(Refused):
+            assert_onevm_receipt(receipt, REVISION, 1000, 1000)
+
+    def test_onevm_identity_binds_receipt_controller_and_loaded_systemd_units(self):
+        receipt, files, statuses = self.onevm_fixture()
+        def read(path, **kwargs):
+            if path == ONEVM_RECEIPT:
+                return json.dumps(receipt).encode()
+            return files[path]
+        def status(args, **kwargs):
+            return SimpleNamespace(stdout="\n".join(f"{k}={v}" for k, v in statuses[args[2]].items()).encode())
+        with patch("cloud_pilot_install.trusted_root_bytes", side_effect=read), \
+                patch("cloud_pilot_install.command", side_effect=status):
+            onevm_identity(REVISION, 1001, 1000)
+            statuses[ONEVM_TIMER]["ActiveState"] = "inactive"
+            with self.assertRaises(Refused):
+                onevm_identity(REVISION, 1001, 1000)
+            statuses[ONEVM_TIMER]["ActiveState"] = "active"
+            statuses[ONEVM_SERVICE]["DropInPaths"] = "override"
+            with self.assertRaises(Refused):
+                onevm_identity(REVISION, 1001, 1000)
+            statuses[ONEVM_SERVICE]["DropInPaths"] = ""
+            statuses[ONEVM_SERVICE]["ExecStart"] += "other"
+            files[Path(receipt["controller_path"])] = b"tampered"
+            with self.assertRaises(Refused):
+                onevm_identity(REVISION, 1001, 1000)
+
+    def test_onevm_missing_root_receipt_refuses_without_inspecting_or_installing(self):
+        with patch("cloud_pilot_install.trusted_root_bytes", side_effect=Refused("missing")), \
+                patch("cloud_pilot_install.command") as cmd:
+            with self.assertRaises(Refused):
+                onevm_identity(REVISION, 1001, 1000)
+            cmd.assert_not_called()
 
     def test_directory_protections(self):
         directory = self.home / "new"
